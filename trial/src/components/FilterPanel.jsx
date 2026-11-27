@@ -2,15 +2,19 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { X, Search, Check, ChevronDown, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { FILTER_OPTIONS, DEFAULT_LINE_STATUS_EXCLUDE, DEFAULT_DATE_FROM, DEFAULT_DATE_TO, isDefaultWindow, todayISO, dateToLabel, sameSet } from '../utils/dataEngine';
 
-// Filter sections. Status Group, OMS, Order Status, Finance Category,
-// Order Category and — per request — State, Warehouse and Courier are
-// intentionally not offered. The backend still accepts every one of those
-// keys, so older shared links keep resolving; they are just not exposed.
+// Filter sections. Status Group, OMS, Order Status, Finance Category and — per
+// request — State, Warehouse and Courier are intentionally not offered. The
+// backend still accepts every one of those keys, so older shared links keep
+// resolving; they are just not exposed.
 const SECTIONS = [
   // `invert`: the stored array is what to HIDE, so a ticked box means
   // "included". Cancelled / refunded / returned start unticked.
   { key:'lineStatusesExclude', label:'Line / Item Status', icon:'📦', opt:'lineStatuses', invert:true },
   { key:'channels',       label:'Channel',           icon:'📡', opt:'channels' },
+  // Which storefront the order came from — pw_store / pw_live / meded_store /
+  // meded_live / 3P Marketplace. Distinct from Channel, which is the selling
+  // platform (PW_Store, flipkart, amazon_india…).
+  { key:'orderCats',      label:'Order Category',    icon:'🏬', opt:'orderCats' },
   { key:'categories',     label:'Category',          icon:'📚', opt:'categories' },
   { key:'payments',       label:'Payment Mode',      icon:'💳', opt:'payments' },
   // Renamed from "Order Type": it now filters the revised product type from

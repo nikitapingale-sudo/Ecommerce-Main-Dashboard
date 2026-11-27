@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { SectionLabel } from '../components/UI';
 import { downloadExcel } from '../utils/dataEngine';
 import { buildObservations, countBySeverity, GROUPS, SEVERITY } from '../utils/observations';
+import { isHidden } from '../hiddenPages';
 
 /* ── Observations ────────────────────────────────────────────────────────────
    Everything here is computed from the same filtered bundle the charts use, so
@@ -98,9 +99,9 @@ function ObsCard({ o, goto, drillTo }) {
         </div>
       )}
 
-      {(o.page || o.drill) && (
+      {((o.page && !isHidden(o.page)) || o.drill) && (
         <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginTop:2 }}>
-          {o.page && (
+          {o.page && !isHidden(o.page) && (
             <button onClick={() => goto && goto(o.page)} style={btn(false)}>
               Open {o.page === 'skusummary' ? 'SKU summary' : o.page === 'components' ? 'component summary' : o.page} →
             </button>

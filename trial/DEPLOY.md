@@ -20,7 +20,7 @@ A `Dockerfile` is included, so the API runs on any container host. **Pick one:**
 
 **Requirements:** ≥ **2 GB RAM** (holds the ~858k-row dataset), **HTTPS** (the Vercel
 frontend is HTTPS — a plain-HTTP API would be blocked as mixed content), and
-**network access to Trino** (`trino-data-replica-1.penpencil.co:443`). ⚠️ If Trino
+**network access to Trino** (`<TRINO_HOST>:443`). ⚠️ If Trino
 is only reachable from inside PhysicsWallah's network, host the API on an internal
 VM / EC2 in that network — a public PaaS won't be able to connect.
 

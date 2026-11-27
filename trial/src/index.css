@@ -90,6 +90,9 @@
 }
 
 html,body,#root{height:100%;font-family:var(--font);background:var(--bg);color:var(--text);font-size:13px;line-height:1.5}
+/* dvh tracks the visible viewport as mobile browser chrome shows and hides;
+   the vh line is the fallback for browsers without dvh. */
+.app-shell{height:100vh;height:100dvh}
 ::-webkit-scrollbar{width:8px;height:8px}
 ::-webkit-scrollbar-track{background:transparent}
 ::-webkit-scrollbar-thumb{background:var(--border2);border-radius:6px}
@@ -108,6 +111,23 @@ input,select{font-family:var(--font);outline:none}
 .spin { animation: pwspin 0.8s linear infinite; }
 @keyframes pwspin { to { transform: rotate(360deg); } }
 
+/* ── Narrow desktop / "Desktop site" on a phone (≤ 1024px) ───────────────────
+   Requesting the desktop site pins the viewport around 980px, which is BELOW
+   the width this header was built for but ABOVE the phone breakpoint — so none
+   of the phone rules apply and the row simply ran off the right edge, clipping
+   the account avatar. Everything in the header except the title is
+   flex-shrink:0, so wrapping is the only thing that can give. */
+@media (max-width: 1024px) {
+  .app-header { flex-wrap: wrap !important; }
+}
+
+/* Default (desktop): show the wide table, hide the stacked card list.
+   This MUST stay above the phone block below. It used to sit after it, and
+   because both rules are plain class selectors the later one won — so
+   .dt-mobile was display:none at every width and phones got a table header,
+   a search box and a pager with no rows in between. */
+.dt-mobile { display: none; }
+
 /* ── Mobile responsiveness (phones ≤ 768px) ──────────────────────────────────
    The dashboard is desktop-first with inline styles, so we override the
    multi-column layouts here. !important is required to beat inline styles. */
@@ -117,19 +137,61 @@ input,select{font-family:var(--font);outline:none}
   [style*="grid-template-columns"]:not(.kpi-grid) {
     grid-template-columns: 1fr !important;
   }
-  /* Top header: let it wrap instead of overflowing, and drop secondary bits. */
-  .app-header { flex-wrap: wrap !important; gap: 8px !important; padding: 10px 12px !important; }
+  /* KPI/stat rows: two per row. Without this floor the auto-fit tracks fall
+     back to one enormous card per row and the KPI block runs for six screens. */
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+
+  /* ── Header: two tidy rows instead of five ──
+     row 1  [≡] [page title] [🔍] [avatar]
+     row 2  [themes] [───── filters & period ─────]
+     The eyebrow goes: "CATEGORY DRILL-DOWN" over two lines above a title that
+     already says the same thing is not worth a third of the first screen. */
+  .app-header { flex-wrap: wrap !important; gap: 8px !important; padding: 9px 12px !important; }
+  .app-eyebrow { display: none !important; }
+  .app-title { font-size: 16px !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #mob-menu-placeholder { order: 0; }
+  .app-titlewrap { order: 1; flex: 1 1 auto !important; min-width: 0; }
+  .gs-trigger { order: 2; min-width: 0 !important; padding: 7px 9px !important; }
+  .gs-label, .gs-kbd { display: none !important; }   /* magnifier only */
+  .app-avatar { order: 3; }
+  .app-theme { order: 4; }
+  .app-filter { order: 5; flex: 1 1 auto !important; }
   .hide-mobile { display: none !important; }
-  /* Tighter page padding so cards use the full width. */
-  .page-scroll { padding: 12px !important; }
+
+  /* Tighter page padding so cards use the full width. The bottom gap clears
+     the floating assistant button, which otherwise sits on top of the last
+     card with no way to scroll past it. */
+  .page-scroll { padding: 12px 12px 76px !important; }
   /* Keep charts a sensible height on small screens. */
   .recharts-responsive-container { min-height: 220px; }
   /* Tables: hide the wide scrolling table, show stacked cards instead. */
   .dt-desktop { display: none; }
   .dt-mobile  { display: block; }
+
+  /* Two cards per row means half the width for the same figure. These are
+     nowrap by design (a wrapped "₹110.91 Cr" is worse than a smaller one), so
+     the size has to come down or the number gets cut mid-digit. */
+  .kpi-value { font-size: 16px !important; }
+  .kpi-grid .kpi-value { letter-spacing: -0.01em; }
+
+  /* Theme switcher: tighter so it shares row 2 with the filter pill rather
+     than pushing it onto a third row. */
+  .app-theme { padding: 2px !important; }
+  .app-theme button { padding: 4px 7px !important; }
+
+  /* Insight pills: smaller so two fit per row rather than one each. */
+  .insight-bar { padding: 8px 10px !important; gap: 6px !important; }
+  .insight-pill { font-size: 11px !important; padding: 4px 9px !important; }
+
+  /* Assistant button: smaller, tucked into the corner, out of the content. */
+  .ew-fab { width: 46px !important; height: 46px !important; right: 14px !important;
+            bottom: 14px !important; font-size: 19px !important; }
+  .ew-panel { right: 8px !important; left: 8px !important; bottom: 68px !important;
+              width: auto !important; max-width: none !important; max-height: 70vh !important; }
 }
-/* Default (desktop): show the table, hide the card list. */
-.dt-mobile { display: none; }
 .ew-dots { display:inline-block; animation: ew-blink 1.2s steps(1,end) infinite; }
 .ew-cursor { display:inline-block; margin-left:1px; animation: ew-blink .9s steps(1,end) infinite; opacity:.6; }
 @keyframes ew-blink { 0%,100% { opacity:.2 } 50% { opacity:1 } }

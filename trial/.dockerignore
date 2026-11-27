@@ -1,0 +1,20 @@
+# Keep secrets, credential stores, logs and data out of the Docker build
+# context (security review F-16). Only scripts/ and requirements are needed.
+**/*.env
+**/.env*
+scripts/users.json
+scripts/sessions.json
+**/*.jsonl
+**/*.log
+scripts/reset_codes.log
+scripts/.b2b_sheet_*
+scripts/__pycache__/
+logs/
+backups/
+data/
+dist/
+node_modules/
+public/
+src/
+.vercel/
+.git/

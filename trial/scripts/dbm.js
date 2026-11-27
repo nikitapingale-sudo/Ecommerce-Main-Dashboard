@@ -51,7 +51,10 @@ function orderStatusGroup(s = '') {
        'Created','Failed'].includes(s)) return 'Received';
   if (['Refund_Failed','Refund_Initiated','Refunded','Redispatch','Replaced',
        'Replacement_Initiated','Return_Failed','Return_Initiated','Returned'].includes(s)) return 'Return/Refund';
-  if (['Shipped & Returned','Lost','Rto'].includes(s)) return 'RTO/Lost';
+  // Order level cannot tell an RTO from a true return (no delivery date);
+  // 'Shipped & Returned' is 99.7% never-delivered, so it groups as RTO.
+  if (['Rto','RTO','Shipped & Returned'].includes(s)) return 'RTO';
+  if (s === 'Lost') return 'Lost';
   return 'Others';
 }
 
@@ -66,7 +69,11 @@ function itemStatusGroup(s = '') {
   if (['Refund_Failed','Refund_Initiated','Refunded','Redispatch','Replaced',
        'Replacement_Initiated','Replacement_Requested','Return_Failed',
        'Return_Initiated','Return_Requested','Returned'].includes(s)) return 'Return/Refund';
-  if (['Lost','Rto','Shipped & Returned'].includes(s)) return 'RTO/Lost';
+  // RTO and customer Return are separate item statuses (11 Sep 2026) — see the
+  // CASE in dbm.py build_query(). 'Return/RTO' is the retired combined value.
+  if (['RTO','Rto','Return/RTO'].includes(s)) return 'RTO';
+  if (['Customer Return','Shipped & Returned'].includes(s)) return 'Return';
+  if (s === 'Lost') return 'Lost';
   if (['Shipped','Shipped Complete'].includes(s)) return 'Shipped';
   return 'Others';
 }
@@ -186,7 +193,12 @@ async function main() {
     database: DB_NAME,
     user:     DB_USER,
     password: DB_PASSWORD,
-    ssl:      DB_SSL === 'true' ? { rejectUnauthorized: false } : false,
+    // Certificate is always verified (security review F-17). Point DB_CA_CERT at
+    // the server's CA bundle when it is not signed by a public CA.
+    ssl:      DB_SSL === 'true'
+                ? { rejectUnauthorized: true,
+                    ...(process.env.DB_CA_CERT ? { ca: fs.readFileSync(process.env.DB_CA_CERT) } : {}) }
+                : false,
     max:      5,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,

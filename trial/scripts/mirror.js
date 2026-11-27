@@ -70,6 +70,14 @@ const EXCLUDE = [
   'src/data.backup.js',
   'logs',
   '*.log',
+  // Secrets, credential stores and audit logs (security review F-18).
+  'scripts/llm.env',
+  'scripts/smtp.env',
+  '*.env',
+  'scripts/users.json',
+  '*.jsonl',
+  'scripts/reset_codes.log',
+  'scripts/.b2b_sheet_last_good.csv.gz',
   '.DS_Store',
   'Thumbs.db',
 ];

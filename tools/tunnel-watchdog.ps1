@@ -47,7 +47,15 @@ foreach ($i in 1..2) {
     } catch { Start-Sleep -Seconds 5 }
 }
 
-if ($healthy) { exit 0 }          # the common case - stay quiet
+if ($healthy) {
+    # The common case. Stay out of the log - a line every 15 minutes would bury
+    # the repairs that actually matter. Stamp a heartbeat file instead, so
+    # "is the watchdog even running?" has an answer without log noise:
+    #   Get-Item $env:TEMP\pw-tunnel-watchdog.alive | Select LastWriteTime
+    Set-Content -Path (Join-Path $env:TEMP 'pw-tunnel-watchdog.alive') `
+                -Value (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') -Encoding utf8
+    exit 0
+}
 
 Say 'public API is NOT healthy'
 
@@ -74,13 +82,37 @@ if ($count -ge $MaxRepairsPerDay) {
     exit 2
 }
 
-if ($WhatIf) { Say 'WhatIf: would run restart-tunnel.ps1'; exit 0 }
+if ($WhatIf) { Say 'WhatIf: would restart the ngrok agent'; exit 0 }
 
 Say ("repairing (attempt {0} today)..." -f ($count + 1))
 Set-Content -Path $state -Value ("{0},{1}" -f $today, ($count + 1)) -Encoding utf8
 
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $restart 2>&1 |
-    ForEach-Object { Add-Content -Path $log -Value ('    ' + $_) -Encoding utf8 }
+# Repair is now just "bounce the agent".
+#
+# It used to run restart-tunnel.ps1, which had to rewrite vercel.json with the
+# new hostname and redeploy, because a Cloudflare QUICK tunnel gets a fresh
+# random *.trycloudflare.com name on every start. That redeploy was the slow,
+# risky part — on 11 Sep it published a half-built snapshot.
+#
+# ngrok keeps the same domain across restarts, so Vercel never needs touching:
+# TUNNEL_URL is set once and the /api/tunnel proxy points at it forever.
+# Killing the agent is enough; PW-Orders-Tunnel restarts it within 5 minutes,
+# and we start it here directly so the outage is seconds rather than minutes.
+Get-Process ngrok -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 3
+$runNgrok = Join-Path $PSScriptRoot 'run-ngrok.cmd'
+if (Test-Path $runNgrok) {
+    # Start-Process, NOT `& cmd /c ... | ForEach-Object`: ngrok (started with
+    # `start /B`) inherits a piped stdout and never closes it, so the pipeline
+    # waited on ngrok forever. The watchdog then hung for 35 hours (24-25 Nov
+    # 2026) and, since the task will not start a second instance while one is
+    # running, nothing watched the tunnel while it sat dead (ERR_NGROK_3200).
+    Start-Process -FilePath $runNgrok -WindowStyle Hidden
+    Start-Sleep -Seconds 12
+} else {
+    Say "run-ngrok.cmd missing at $runNgrok - cannot repair."
+    exit 4
+}
 
 # ── Confirm the repair actually worked. ─────────────────────────────────────
 Start-Sleep -Seconds 5

@@ -53,17 +53,26 @@ function growthOf(mv, dimKey, name) {
   const hit = [...(d.up || []), ...(d.down || [])].find(x => x.name === name);
   return hit ? ` · 30-day trend ${r0(hit.deltaPct)}` : '';
 }
+// Whole-word match. A plain substring test matched the state code "OR" inside
+// "report", so "tell me report of 23rd November" answered with Odisha's figures.
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const hasWord = (t, name) => {
+  const n = String(name || '').toLowerCase().trim();
+  if (!n || n === 'unknown') return false;
+  if (n.length <= 3 && !/\d/.test(n)) return false;   // bare 2–3 letter codes are too ambiguous
+  return new RegExp(`(^|[^a-z0-9])${escRe(n)}([^a-z0-9]|$)`).test(t);
+};
 function findEntity(t, b) {
   const by = b.by || {};
   // Coupon codes (short, exact-ish) — check first.
   for (const c of (b.couponStats?.coupons || []))
-    if (c.coupon && t.includes(c.coupon.toLowerCase())) return { type: 'coupon', row: c };
+    if (c.coupon && c.coupon.length >= 4 && hasWord(t, c.coupon)) return { type: 'coupon', row: c };
   for (const c of (by.channel || []))
-    if (c.name && c.name !== 'Unknown' && t.includes(c.name.toLowerCase())) return { type: 'channel', row: c };
+    if (hasWord(t, c.name)) return { type: 'channel', row: c };
   for (const c of (by.parent || []))
-    if (c.name && c.name !== 'Unknown' && t.includes(c.name.toLowerCase())) return { type: 'category', row: c };
+    if (hasWord(t, c.name)) return { type: 'category', row: c };
   for (const c of (by.state || []))
-    if (c.name && c.name !== 'Unknown' && t.includes(c.name.toLowerCase())) return { type: 'state', row: c };
+    if (hasWord(t, c.name)) return { type: 'state', row: c };
   // SKU by a meaningful word in its name (≥5 chars), pick highest-revenue match.
   const words = t.split(/[^a-z0-9]+/).filter(w => w.length >= 5);
   if (words.length) {
@@ -135,6 +144,27 @@ export function buildContext(b) {
     monthlyTrend: months,
     recommendations: recommendations(b).slice(0, 5).map(r => `${r.title} — ${r.detail}`),
   };
+}
+
+// A specific day / date range needs the live engine — the offline bundle only
+// holds the current view's totals, so guessing would give a wrong number.
+const MONTHS = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
+const DATE_Q = new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:${MONTHS})\\b|\\b(?:${MONTHS})\\s+\\d{1,2}(?:st|nd|rd|th)?\\b`
+  + `|\\b\\d{4}-\\d{2}-\\d{2}\\b|\\b\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}\\b|\\byesterday\\b|\\bday before\\b|\\btoday\\b`);
+
+/**
+ * What the widget shows when the live AI cannot be reached. Always labelled, so
+ * a rough offline figure is never mistaken for a real answer.
+ */
+export function offlineAnswer(q, b) {
+  const t = (q || '').toLowerCase();
+  const note = '⚠️ The live AI assistant is not reachable right now, so this is a basic offline answer '
+    + 'from the data on your screen.';
+  if (DATE_Q.test(t)) {
+    return `${note}\n\n📅 Questions about a specific date need the live assistant. Please try again in a `
+      + 'minute — or set that date in the date filter at the top and ask "give me a business summary".';
+  }
+  return `${note}\n\n${answer(q, b)}`;
 }
 
 // ── Main answer engine (rule-based fallback) ──

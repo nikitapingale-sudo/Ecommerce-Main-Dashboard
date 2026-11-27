@@ -86,23 +86,35 @@ export function todayISO() {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-// Order-date window the dashboard opens on: 1 Apr 2026 → today.
-//
-// The upper bound is STORED OPEN ('') and only RENDERED as today's date (see
-// dateToLabel). It must not be stamped with the literal date, because the
-// default view is answered from a frozen CDN snapshot (see isDefaultFilters):
-// stamping made an explicitly-picked "today" compare equal to the default, so
-// it silently returned the snapshot's numbers — which end at whenever the
-// snapshot was generated, not at today. That produced the contradiction where
-// 1 Apr → 19 Aug (snapshot, stale) reported LESS revenue than 1 Apr → 18 Aug
-// (live API). Open-ended means "up to the latest data"; any date the user
-// actually picks is a real filter and goes to the live API.
-export const DEFAULT_DATE_FROM = '2026-04-01';
-export const DEFAULT_DATE_TO = '';
+// Yesterday, local time. Today is deliberately NOT part of the default window:
+// a day read before it has closed is a few percent complete, so including it
+// drags every average down and makes the latest day look like a collapse.
+export function yesterdayISO() {
+  const d = new Date();
+  d.setDate(d.getDate() - 1);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 
-// What to SHOW for an open upper bound. The window runs to the current date, so
-// that is what the pickers and the header chip display.
-export const dateToLabel = (v) => v || todayISO();
+// Order-date window the dashboard opens on: 1 Apr 2026 → yesterday.
+//
+// The upper bound used to be stored OPEN ('') and only rendered as today. It is
+// now stamped with yesterday's date, which is what the pickers and the header
+// chip show. Two things this must keep honouring:
+//   • The default view is answered from a frozen CDN snapshot (see
+//     isDefaultFilters), so the snapshot has to be regenerated with THIS window
+//     — 1 Apr → yesterday — or the default view reports a window it does not
+//     actually cover. That mismatch is what once made 1 Apr → 19 Aug report
+//     less revenue than 1 Apr → 18 Aug.
+//   • Evaluated once, at module load. A tab left open across midnight keeps the
+//     window it started with rather than silently shifting under the reader;
+//     a reload picks up the new day.
+export const DEFAULT_DATE_FROM = '2026-04-01';
+export const DEFAULT_DATE_TO = yesterdayISO();
+
+// What to SHOW for an upper bound. The default now carries a real date, so this
+// only fills in for a bound the user has actively cleared.
+export const dateToLabel = (v) => v || yesterdayISO();
 
 // True when the order-date window is the untouched default one.
 export function isDefaultWindow(f) {
@@ -116,10 +128,16 @@ export function isDefaultWindow(f) {
 // Held as an EXCLUDE list rather than an allow-list so a status that shows up in
 // the source later is still counted instead of silently disappearing.
 export const DEFAULT_LINE_STATUS_EXCLUDE = [
-  'Cancelled', 'cancelled',          // Viniculum conditional + 3P
+  'Cancelled', 'cancelled', 'CANCELLED',
   'Refunded',
-  'returned', 'Returned',            // 3P + the conditional bucket
-  'Shipped & Returned',              // raw Viniculum spelling
+  'returned', 'Returned',
+  'Shipped & Returned',
+  'RETURN', 'Customer Return',       // pre-rename Shopify + PW Store returns; post-rename replaced by 'Return - Shopify' / 'Return - PW Store'
+  'Return - Shopify',                // Shopify returns (post-SQL rename)
+  'RTO', 'RTO - Shopify',            // pre-rename RTO + post-rename Shopify RTO
+  'Lost', 'lost',
+  'rejected', 'Rejected',
+  'unfulfillable', 'Unfulfillable', 'UNFULFILLABLE',
 ];
 
 // Order-insensitive set comparison for string arrays.
@@ -162,6 +180,54 @@ async function tryStaticSnapshot(path) {
   }
 }
 
+// ─── Offline filter bundles ──────────────────────────────────────────────────
+//  snap.py pre-builds one static bundle per channel and per purchase level on
+//  the default date window (public/data/f/*.json + index.json). They let the
+//  filters people actually click keep working when the live backend is off —
+//  previously ANY filter died with "API 404" the moment this laptop was.
+//
+//  The key is built the same way on both sides; `offline_key()` in snap.py is
+//  the other half. Only a filter that is the default window plus exactly ONE
+//  channel or purchase level can match: anything richer was never pre-built,
+//  and serving a near-miss would quietly answer a different question.
+let _offlineIndex;                       // undefined = not tried, null = none
+
+async function offlineManifest() {
+  if (_offlineIndex !== undefined) return _offlineIndex;
+  _offlineIndex = await tryStaticSnapshot('/data/f/index.json');
+  return _offlineIndex;
+}
+
+function offlineKeyFor(filters) {
+  if (!filters || !isDefaultWindow(filters)) return null;
+  let key = null;
+  for (const [k, v] of Object.entries(filters)) {
+    if (k === 'dateFrom' || k === 'dateTo') continue;
+    if (k === 'lineStatusesExclude') {
+      if (!sameSet(v, DEFAULT_LINE_STATUS_EXCLUDE)) return null;  // not the built window
+      continue;
+    }
+    if (v == null || v === '' || (Array.isArray(v) && v.length === 0)) continue;
+    // A second active filter, or a multi-select: no pre-built bundle for that.
+    if (key) return null;
+    if ((k !== 'channels' && k !== 'purchaseLevels') || !Array.isArray(v) || v.length !== 1) return null;
+    key = `${k}=${v[0]}`;
+  }
+  return key;
+}
+
+async function tryOfflineBundle(filters, kind = 'summary') {
+  const key = offlineKeyFor(filters);
+  if (!key) return null;
+  const idx = await offlineManifest();
+  const entry = idx && idx.files && idx.files[key];
+  if (!entry) return null;
+  // Older manifests stored a bare filename for the summary; accept both.
+  const fname = typeof entry === 'string' ? (kind === 'summary' ? entry : null) : entry[kind];
+  if (!fname) return null;
+  return tryStaticSnapshot(`/data/f/${fname}`);
+}
+
 // ─── Empty bundle (initial render / fallback) ────────────────────────────────
 export const EMPTY_METRICS = {
   orders: 0, lines: 0, qty: 0, rev: 0, mrpSum: 0, discount: 0, discPct: 0,
@@ -190,17 +256,60 @@ export const EMPTY_BUNDLE = {
 };
 
 // ─── API calls ───────────────────────────────────────────────────────────────
-export async function fetchSummary(filters = {}) {
+//
+// `parts` splits the bundle so a filter change does not wait on data the page
+// in front of you does not show (see aggregate.py CORE_PARTS/EXTRA_PARTS):
+//   'core'  — headline metrics, breakdowns, trend, hierarchy. ~26% quicker than
+//             the whole bundle on a large filter, and it is what Overview needs.
+//   'extra' — SKU table, coupon stats, pendency and movers, fetched in the
+//             background straight after and merged in when it lands.
+// Omit it to get everything in one call (what the static snapshot holds).
+export async function fetchSummary(filters = {}, parts, dims, grans) {
   // Default (unfiltered) view: serve the firewall-proof static snapshot first.
+  // The snapshot is a FULL bundle, so it answers 'core' and 'extra' alike —
+  // and every dimension, so `dims` needs no handling on this path either.
   if (isDefaultFilters(filters)) {
     const snap = await tryStaticSnapshot('/data/summary.json');
     if (snap) return snap;
   }
-  const res = await apiFetchRetry(apiUrl('/summary', { filters }));
-  if (!res.ok) {
+  // FALL BACK TO THE LAST PUBLISHED DATA rather than failing.
+  //
+  // The live backend runs on one laptop and Trino is reachable only on the PW
+  // VPN, so a filtered request can be unanswerable for ordinary reasons: the
+  // laptop is off, the VPN dropped, the backend is restarting. Until 7 Oct 2026
+  // that showed a dead "Could not load data · API 404" page, which reads as the
+  // dashboard being broken when in fact perfectly good figures were sitting on
+  // the CDN.
+  //
+  // So: try the live API, and if it cannot answer, serve the published snapshot
+  // and SAY SO. The snapshot is the unfiltered view, so the numbers are NOT the
+  // filter that was asked for — `_stale` carries that fact to the UI, which
+  // must surface it. Silently showing unfiltered numbers under a filter the
+  // user selected would be worse than the error it replaces.
+  let res, netErr = null;
+  try {
+    res = await apiFetchRetry(apiUrl('/summary', { filters, parts, dims, grans }));
+  } catch (err) {
+    netErr = err;                       // backend unreachable (DNS/refused/CORS)
+  }
+  if (netErr || !res.ok) {
     let detail = '';
-    try { detail = (await res.json()).error || ''; } catch { /* ignore */ }
-    throw new Error(`API ${res.status} ${res.statusText}${detail ? ` — ${detail}` : ''}`);
+    if (!netErr) { try { detail = (await res.json()).error || ''; } catch { /* ignore */ } }
+    const why = netErr
+      ? (netErr.message || 'the backend is not reachable')
+      : `API ${res.status} ${res.statusText}${detail ? ` — ${detail}` : ''}`;
+    // First choice: a pre-built bundle for THIS filter. The figures are then
+    // genuinely the filter the user asked for, just as of the last publish.
+    const exact = await tryOfflineBundle(filters);
+    if (exact) {
+      return { ...exact, _stale: { why, at: exact?.meta?.maxDate || null, applied: true } };
+    }
+    // Otherwise the unfiltered snapshot, clearly flagged as unfiltered.
+    const snap = await tryStaticSnapshot('/data/summary.json');
+    if (snap) {
+      return { ...snap, _stale: { why, at: snap?.meta?.maxDate || null, applied: false } };
+    }
+    throw new Error(why);
   }
   return res.json();
 }
@@ -267,47 +376,11 @@ export async function chatLLMStream({ question, context = {}, history = [], onDe
 }
 
 // ─── Auth ─────────────────────────────────────────────────────────────────
-async function authPost(path, payload) {
-  const res = await fetch(`${API_BASE}/auth/${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
-  return data;
-}
-export const authRegister = (email, password) => authPost('register', { email, password });
-export const authLogin    = (email, password) => authPost('login', { email, password });
-export const authForgot   = (email) => authPost('forgot', { email });
-export const authReset    = (email, code, password) => authPost('reset', { email, code, password });
-
-// ─── Client session (expiring token) ───────────────────────────────────────
-//  The backend issues a token with an `expiresAt` (epoch seconds). We persist
-//  it and treat the session as valid only while unexpired. (Note: with the
-//  current firewall-friendly setup the data APIs are not token-gated server
-//  side — this gate is the dashboard's own login/expiry layer. Moving to
-//  SSO / httpOnly cookies is the recommended next step, per report F-01/F-23.)
-export function saveSession({ token, email, expiresAt }) {
-  localStorage.setItem('pw_token', token || '');
-  localStorage.setItem('pw_email', email || '');
-  localStorage.setItem('pw_token_exp', String(expiresAt || 0));
-}
-
-export function getSession() {
-  const token = localStorage.getItem('pw_token');
-  const email = localStorage.getItem('pw_email');
-  const exp = Number(localStorage.getItem('pw_token_exp') || 0);
-  if (!token || !email) return null;
-  if (exp && Date.now() / 1000 > exp) { clearSession(); return null; }  // expired
-  return { token, email, expiresAt: exp };
-}
-
-export function clearSession() {
-  localStorage.removeItem('pw_token');
-  localStorage.removeItem('pw_email');
-  localStorage.removeItem('pw_token_exp');
-}
+//  Sign-in is handled by components/AccessGate.jsx: the session lives only in
+//  the httpOnly `pw_session` cookie (security review F-23). The old password
+//  login page and its localStorage session helpers were removed; clear any
+//  copy an earlier build left behind.
+try { ['pw_token', 'pw_email', 'pw_token_exp'].forEach(k => localStorage.removeItem(k)); } catch { /* private mode */ }
 
 // Download ALL filtered rows as CSV (server-generated, not capped).
 export async function downloadFilteredCsv({ filters = {}, search = '', name = 'raw_orders' } = {}) {
@@ -321,17 +394,41 @@ export async function downloadFilteredCsv({ filters = {}, search = '', name = 'r
   URL.revokeObjectURL(url);
 }
 
+// Target vs Achieved: the FY27 plan grid beside revenue per planning category,
+// per month, for the current filters. Its own bundle part (not core or extra)
+// so only this page pays for it — see aggregate.py ON_DEMAND_PARTS.
+export async function fetchTargets(filters = {}) {
+  const b = await fetchSummary(filters, 'targetAchievement');
+  // The default view is answered by the static snapshot, which carries the
+  // whole bundle — so pull the part out rather than assuming a bare response.
+  return b.targetAchievement || null;
+}
+
 // Component-Level Summary: aggregated component data for the current filters.
 export async function fetchComponents(filters = {}) {
   if (isDefaultFilters(filters)) {
     const snap = await tryStaticSnapshot('/data/components.json');
     if (snap) return snap;
   }
-  const res = await apiFetchRetry(apiUrl('/components', { filters }));
-  if (!res.ok) {
+  // Same fallback ladder as fetchSummary: live API, then a pre-built copy of
+  // THIS filter, then the unfiltered snapshot — never a dead page.
+  let res, netErr = null;
+  try {
+    res = await apiFetchRetry(apiUrl('/components', { filters }));
+  } catch (err) {
+    netErr = err;
+  }
+  if (netErr || !res.ok) {
     let detail = '';
-    try { detail = (await res.json()).error || ''; } catch { /* ignore */ }
-    throw new Error(`API ${res.status} ${res.statusText}${detail ? ` — ${detail}` : ''}`);
+    if (!netErr) { try { detail = (await res.json()).error || ''; } catch { /* ignore */ } }
+    const why = netErr
+      ? (netErr.message || 'the backend is not reachable')
+      : `API ${res.status} ${res.statusText}${detail ? ` — ${detail}` : ''}`;
+    const exact = await tryOfflineBundle(filters, 'components');
+    if (exact) return { ...exact, _stale: { why, applied: true } };
+    const snap = await tryStaticSnapshot('/data/components.json');
+    if (snap) return { ...snap, _stale: { why, applied: false } };
+    throw new Error(why);
   }
   return res.json();
 }
@@ -354,8 +451,22 @@ export async function downloadSummaryCsv({ kind, filters = {}, name } = {}) {
 }
 
 export async function fetchRows({ filters = {}, offset = 0, limit = 200, search = '' } = {}) {
-  const res = await apiFetchRetry(apiUrl('/rows', { filters, offset, limit, search }));
-  if (!res.ok) throw new Error(`API ${res.status} ${res.statusText}`);
+  // Raw Data streams individual ORDER ROWS, which no snapshot carries — there
+  // is no offline answer to give. Return an empty page with a reason rather
+  // than throwing, so the page explains itself instead of showing "API 404".
+  let res, netErr = null;
+  try {
+    res = await apiFetchRetry(apiUrl('/rows', { filters, offset, limit, search }));
+  } catch (err) {
+    netErr = err;
+  }
+  if (netErr || !res.ok) {
+    const why = netErr
+      ? (netErr.message || 'the backend is not reachable')
+      : `API ${res.status} ${res.statusText}`;
+    return { rows: [], total: 0, offset, limit,
+             _stale: { why, applied: false, rowsUnavailable: true } };
+  }
   return res.json();
 }
 
@@ -393,6 +504,13 @@ export function groupArr(bundle, col) {
 }
 
 export function groupByDate(bundle, gran) {
+  // Deliberately NOT derived from the daily series by summing.
+  //
+  // orders/qty/revenue would roll up exactly, but `lines` would not: a few
+  // line ids appear on more than one order_date, so summing daily DISTINCT
+  // line counts double-counts them (measured: +30 lines/month, ~0.017%).
+  // Small, but silently wrong. The week key is computed with integer date
+  // arithmetic server-side instead, which made the roll-up unnecessary.
   return (bundle && bundle.date && bundle.date[gran]) || [];
 }
 
@@ -401,7 +519,7 @@ export const FILTER_OPTIONS = {
   channels: [], warehouses: [], states: [], payments: [], oms: [], orderTypes: [],
   purchaseLevels: [], categories: [], finCats: [], orderCats: [], couriers: [], coupons: [],
   orderStatuses: [], lineStatuses: [], materialTypes: [],
-  brands: [], statuses: ['Cancelled','Delivered','Packed','Received','Return/Refund','RTO/Lost','Shipped'],
+  brands: [], statuses: ['Cancelled','Delivered','Lost','Packed','Received','Return','Return/Refund','RTO','Shipped'],
 };
 
 const names = (arr) => (arr || []).map(x => x.name).filter(n => n && n !== 'Unknown').sort();
@@ -468,16 +586,32 @@ export const fmtCr = (n) => {
   return '₹' + Math.round(n).toLocaleString('en-IN');
 };
 
+// Multi-sheet workbook: { 'Sheet name': rows[] }. Empty sheets are skipped.
+// Excel rejects sheet names over 31 chars or containing []:*?/\, so they are
+// sanitised here rather than failing at write time.
+// Written by the in-house writer in xlsxWriter.js, not the SheetJS package
+// (security review F-11).
+export function downloadWorkbook(sheets, name) {
+  import('./xlsxWriter.js').then(({ buildWorkbook, saveBlob }) => {
+    const list = [];
+    Object.entries(sheets).forEach(([sheetName, rows]) => {
+      if (!rows || !rows.length) return;
+      const safe = String(sheetName).replace(/[[\]:*?/\\]/g, '-').slice(0, 31);
+      list.push({ name: safe, rows });
+    });
+    if (!list.length) return;
+    saveBlob(buildWorkbook(list), `${name}.xlsx`);
+  });
+}
+
 export function downloadExcel(rows, name) {
-  import('xlsx').then(X => {
-    const ws = X.utils.json_to_sheet(rows.map(r => {
+  import('./xlsxWriter.js').then(({ buildWorkbook, saveBlob }) => {
+    const data = rows.map(r => {
       const o = {};
       Object.entries(r).forEach(([k, v]) => { o[k] = v instanceof Set ? v.size : v; });
       return o;
-    }));
-    const wb = X.utils.book_new();
-    X.utils.book_append_sheet(wb, ws, 'Data');
-    X.writeFile(wb, `${name}.xlsx`);
+    });
+    saveBlob(buildWorkbook([{ name: 'Data', rows: data }]), `${name}.xlsx`);
   });
 }
 
@@ -487,13 +621,23 @@ export function downloadExcel(rows, name) {
 export const STATUS_COLOR = {
   Delivered: 'var(--st-good)', Shipped: 'var(--ord-2)', Packed: 'var(--ord-3)',
   Received: 'var(--ord-1)', Cancelled: 'var(--st-critical)',
-  'Return/Refund': 'var(--st-serious)', 'RTO/Lost': 'var(--st-warning)',
+  'Return/Refund': 'var(--st-serious)',
+  // Split out of 'RTO/Lost' (11 Sep 2026); old name kept for cached bundles.
+  RTO: 'var(--st-warning)', Return: 'var(--st-serious)',
+  Lost: 'var(--st-critical)', 'RTO/Lost': 'var(--st-warning)',
   Closed: 'var(--ord-4)', Others: 'var(--text3)',
 };
 export const ITEM_STATUS_COLOR = {
   Delivered: 'var(--st-good)', Shipped: 'var(--ord-2)', Packed: 'var(--ord-3)',
   Allocated: 'var(--ord-1)', Confirmed: 'var(--series-7)', Pending: 'var(--series-4)',
-  'Return/Refund': 'var(--st-serious)', 'RTO/Lost': 'var(--st-warning)',
+  'Return/Refund': 'var(--st-serious)',
+  // RTO and Returned were split out of the old combined 'RTO/Lost' bucket
+  // (11 Sep 2026). RTO is a failed delivery — a warning state; Returned is a
+  // customer sending goods back after delivery, which sits with the other
+  // money-comes-back statuses. 'RTO/Lost' is kept so a bundle cached before
+  // the split still finds a colour instead of falling through to grey.
+  RTO: 'var(--st-warning)', Return: 'var(--st-serious)',
+  Lost: 'var(--st-critical)', 'RTO/Lost': 'var(--st-warning)',
   Cancelled: 'var(--st-critical)',
   Closed: 'var(--ord-4)',   // own lifecycle state — not a cancellation
   Others: 'var(--text3)',

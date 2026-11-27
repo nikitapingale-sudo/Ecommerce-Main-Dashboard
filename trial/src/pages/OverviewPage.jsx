@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { AreaChart, Area, BarChart, Bar, ResponsiveContainer, XAxis, YAxis, CartesianGrid, Tooltip, Legend } from 'recharts';
 import { X } from 'lucide-react';
 import { Card, StatList, InsightBar, DataTable } from '../components/UI';
-import { metrics, groupArr, groupByDate, fmt, fmtCr, pct, full, fullMoney, STATUS_COLOR, COLORS, ORDINAL, FILTER_OPTIONS } from '../utils/dataEngine';
+import { metrics, groupArr, groupByDate, fmt, fmtCr, pct, full, fullMoney, STATUS_COLOR, COLORS, ORDINAL, FILTER_OPTIONS, todayISO } from '../utils/dataEngine';
 
 const TT = ({ active, payload, label }) => {
   if (!active || !payload?.length) return null;
@@ -224,7 +224,7 @@ function DeltaCell({ v }) {
   );
 }
 
-function DeltaTable({ rows }) {
+function DeltaTable({ delta }) {
   // Compact: 7 columns in one card, so the padding is trimmed and the numbers
   // sit closer together rather than drifting apart across the width.
   // width:1% makes each numeric column shrink to its content; the Metric column
@@ -236,15 +236,21 @@ function DeltaTable({ rows }) {
   const TD = { textAlign: 'right', fontSize: 12, fontWeight: 700, color: 'var(--text)',
                padding: '5px 0 5px 18px', fontVariantNumeric: 'tabular-nums',
                borderTop: '1px solid var(--border)', whiteSpace: 'nowrap', width: '1%' };
+  const d = delta || {};
+  const rows = d.rows;
   return (
-    <Card title="📊 DoD & WoW" subtitle="Latest day vs yesterday · last 7 days vs the 7 before" height="auto">
+    <Card title="📊 DoD & WoW"
+          subtitle={rows
+            ? `${shortDate(d.dayDate)} vs ${shortDate(d.prevDate)} · 7 days to ${shortDate(d.weekTo)} vs the 7 before · today excluded, it is still filling in`
+            : 'Closed days only — today is excluded'}
+          height="auto">
       {!rows ? <div style={{ fontSize: 12, color: 'var(--text3)' }}>Not enough history</div> : (
         <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'auto' }}>
           <thead>
             <tr>
               <th style={{ ...TH, textAlign: 'left', width: 'auto', paddingLeft: 0 }}>Metric</th>
-              <th style={TH}>Latest day</th>
-              <th style={TH}>Yesterday</th>
+              <th style={TH}>{shortDate(d.dayDate)}</th>
+              <th style={TH}>{shortDate(d.prevDate)}</th>
               <th style={TH}>DoD</th>
               <th style={TH}>Last 7d</th>
               <th style={TH}>Prior 7d</th>
@@ -270,6 +276,82 @@ function DeltaTable({ rows }) {
   );
 }
 
+/* ── Storefront funnel, compact ───────────────────────────────────────────────
+   The headline version of the Funnel Analysis page: stage, user-days, and how
+   much of the previous stage carried through. Traffic, not orders — so it moves
+   with the date filter only, which the subtitle states. */
+const FUNNEL_STEPS = [
+  { key: 'page_view_users',   label: 'Page view',          of: null },
+  { key: 'plp_users',         label: 'Product listing',    of: 'page_view_users' },
+  { key: 'pdp_users',         label: 'Product page',       of: 'plp_users' },
+  { key: 'intent',            label: 'Intent (bag / buy)', of: 'pdp_users' },
+  { key: 'place_order_users', label: 'Place order',        of: 'intent' },
+  { key: 'proceed_pay_users', label: 'Proceed to pay',     of: 'place_order_users' },
+  { key: 'success_txn_users', label: 'Payment success',    of: 'proceed_pay_users' },
+];
+
+function FunnelTable({ funnel, goto }) {
+  if (!funnel) return null;
+  const t = { ...funnel.totals, intent: funnel.intent };
+  const top = t.page_view_users || 0;
+  const n0 = (v) => Math.round(v || 0).toLocaleString('en-IN');
+  const tone = (p) => p === null ? 'var(--text3)'
+    : p >= 60 ? 'var(--st-good)' : p >= 30 ? 'var(--st-warning)'
+    : p >= 12 ? 'var(--st-serious)' : 'var(--st-critical)';
+  const TH = { textAlign:'right', fontSize:9.5, fontWeight:700, color:'var(--text3)',
+               textTransform:'uppercase', letterSpacing:'.03em', padding:'0 0 5px 16px',
+               whiteSpace:'nowrap', width:'1%' };
+  const TD = { textAlign:'right', fontSize:12, fontWeight:700, color:'var(--text)',
+               padding:'5px 0 5px 16px', fontVariantNumeric:'tabular-nums',
+               borderTop:'1px solid var(--border)', whiteSpace:'nowrap', width:'1%' };
+  return (
+    <Card title="🔻 Storefront Funnel" height="auto"
+          subtitle={`${funnel.days} days · user-days at each step · traffic, so the date filter applies but the others do not`}
+          right={goto && (
+            <button onClick={() => goto('funnel')}
+              style={{ fontSize:11, fontWeight:700, padding:'5px 11px', borderRadius:'var(--r)',
+                       background:'var(--accent-soft)', color:'var(--accent)',
+                       border:'1px solid var(--accent)' }}>Full analysis →</button>
+          )}>
+      <table style={{ width:'100%', borderCollapse:'collapse' }}>
+        <thead>
+          <tr>
+            <th style={{ ...TH, textAlign:'left', width:'auto', paddingLeft:0 }}>Stage</th>
+            <th style={TH}>Users</th>
+            <th style={TH}>Kept</th>
+            <th style={TH}>Of page views</th>
+          </tr>
+        </thead>
+        <tbody>
+          {FUNNEL_STEPS.map(s => {
+            const v = t[s.key] || 0;
+            const prev = s.of ? (t[s.of] || 0) : null;
+            const kept = prev ? v / prev * 100 : null;
+            return (
+              <tr key={s.key}>
+                <td style={{ ...TD, textAlign:'left', fontWeight:600, color:'var(--text2)',
+                             width:'auto', paddingLeft:0 }}>{s.label}</td>
+                <td style={TD}>{n0(v)}</td>
+                <td style={{ ...TD, color: tone(kept) }}>{kept === null ? '—' : `${kept.toFixed(1)}%`}</td>
+                <td style={{ ...TD, color:'var(--text2)', fontWeight:600 }}>
+                  {top ? `${(v / top * 100).toFixed(1)}%` : '—'}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <div style={{ fontSize:11, color:'var(--text3)', marginTop:8 }}>
+        Overall conversion <b style={{ color:'var(--text)' }}>
+          {funnel.rates?.overallCvr == null ? '—' : `${funnel.rates.overallCvr.toFixed(2)}%`}
+        </b> · payment failure rate <b style={{ color:'var(--text)' }}>
+          {funnel.rates?.txnFailRate == null ? '—' : `${funnel.rates.txnFailRate.toFixed(2)}%`}
+        </b>
+      </div>
+    </Card>
+  );
+}
+
 /* ── Plain stat card (label on top, big value) — matches the KPI-section mock ─ */
 function StatCard({ label, value, accent, sub, title, emphasis }) {
   return (
@@ -280,7 +362,7 @@ function StatCard({ label, value, accent, sub, title, emphasis }) {
                   cursor: title ? 'help' : undefined }}>
       <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text3)', textTransform: 'uppercase',
                     letterSpacing: '.03em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{label}</div>
-      <div style={{ fontFamily: 'var(--serif)', fontSize: 20, fontWeight: 800, color: accent || 'var(--text)',
+      <div className="kpi-value" style={{ fontFamily: 'var(--serif)', fontSize: 20, fontWeight: 800, color: accent || 'var(--text)',
                     marginTop: 4, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{value}</div>
       {sub && <div style={{ fontSize: 10, fontWeight: 600, color: 'var(--text3)', marginTop: 2,
                     whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{sub}</div>}
@@ -403,20 +485,54 @@ export default function OverviewPage({ data, filters, goto, drillTo }) {
              aov: orders > 0 ? revenue / orders : 0,
              asp: qty > 0 ? revenue / qty : 0 };
   }, [ocRows]);
+  // Product material type — the revised product classification, straight from
+  // the catalogue. Every field the table needs (orders, qty, revenue, asp, aov,
+  // revShare) is already computed server-side in by.materialType, so this is a
+  // sort, not a recomputation. "Unknown" is left in rather than hidden: it is a
+  // real gap in the catalogue and dropping it would make the shares add to more
+  // than the revenue actually classified.
+  const mtRows = useMemo(
+    () => [...((data.by && data.by.materialType) || [])].sort((a, b) => b.revenue - a.revenue),
+    [data]);
+  const mtTotal = useMemo(() => {
+    if (!mtRows.length) return null;
+    const sum = (k) => mtRows.reduce((a, r) => a + (r[k] || 0), 0);
+    const qty = sum('qty'), revenue = sum('revenue'), orders = sum('orders');
+    // AOV/ASP recomputed from the totals — averaging the per-row averages would
+    // weight a 300-order type the same as a 300,000-order one.
+    return { name: 'Total', orders, lines: sum('lines'), qty, revenue,
+             revShare: 100,
+             aov: orders > 0 ? revenue / orders : 0,
+             asp: qty > 0 ? revenue / qty : 0 };
+  }, [mtRows]);
+
   // Segment breakdown (orders/lines/qty/revenue per 1P/3P/B2B) — for the funnels.
   const bySeg = useMemo(() => ((data.by && data.by.purchaseLevel) || []).filter(r => ['1P', '3P', 'B2B'].includes(r.name)), [data]);
   const segRows = (measure) => bySeg.map(r => ({ name: r.name, value: r[measure] || 0, color: SEG_COLORS[r.name] }));
 
-  // Week-over-week % (last 7 days vs the prior 7) — robust to partial months.
+  // Storefront traffic for the current date window (null until it loads, or if
+  // the traffic source is unavailable — the card simply does not render).
+  const dau = data.dau || null;
+
+  // The daily series with TODAY dropped. Today is only part-reported while it is
+  // still running, so counting it makes the latest day look like a collapse and
+  // drags the 7-day window down with it. Every day-on-day and week-on-week
+  // figure on this page reads from here so they all use the same basis.
+  // A window that already ends before today is returned untouched.
+  const dailyToYesterday = useMemo(
+    () => groupByDate(data, 'day').filter(r => r.date < todayISO()), [data]);
+
+  // Week-over-week % (last 7 days to yesterday vs the 7 before) — robust to
+  // partial months.
   const wow = useMemo(() => {
-    const d = groupByDate(data, 'day');
+    const d = dailyToYesterday;
     if (d.length < 14) return {};
     const sum = (arr, k) => arr.reduce((s, r) => s + (r[k] || 0), 0);
     const l = d.slice(-7), p = d.slice(-14, -7);
     const pct2 = (a, b) => (b ? (a - b) / b * 100 : undefined);
     return { orders: pct2(sum(l,'orders'), sum(p,'orders')), revenue: pct2(sum(l,'revenue'), sum(p,'revenue')),
              qty: pct2(sum(l,'qty'), sum(p,'qty')) };
-  }, [data]);
+  }, [dailyToYesterday]);
 
   // Prepaid share, computed the same way the server computes codPct: distinct
   // orders on that payment mode over distinct orders overall. by.payment's
@@ -437,9 +553,11 @@ export default function OverviewPage({ data, filters, goto, drillTo }) {
     { name: 'Cancelled',     value: m.cancelled, pct: m.cancelRate,       drill: 'Cancelled' },
   ]), [m]);
 
-  // Day-on-day and week-on-week movement for the table.
+  // Day-on-day and week-on-week movement for the table. Both compare CLOSED
+  // days only: yesterday against the day before, and the 7 days ending
+  // yesterday against the 7 before those.
   const deltaRows = useMemo(() => {
-    const d = groupByDate(data, 'day');
+    const d = dailyToYesterday;
     if (d.length < 3) return null;
     const sum = (arr, k) => arr.reduce((s, r) => s + (r[k] || 0), 0);
     const pc = (a, b) => (b ? (a - b) / b * 100 : null);
@@ -453,8 +571,15 @@ export default function OverviewPage({ data, filters, goto, drillTo }) {
       week: sum(l7, key),    prevWeek: sum(p7, key),    wow: pc(sum(l7, key), sum(p7, key)),
     });
     const n = (v) => Math.round(v || 0).toLocaleString('en-IN');
-    return [mk('orders', 'Orders', n), mk('revenue', 'Revenue', fmtCr), mk('qty', 'Qty', n)];
-  }, [data]);
+    return {
+      // The two days being compared are named in the header rather than called
+      // "latest"/"yesterday", so the table cannot be misread when the filter
+      // ends somewhere other than yesterday.
+      dayDate: cur?.date, prevDate: prv?.date,
+      weekFrom: l7[0]?.date, weekTo: cur?.date,
+      rows: [mk('orders', 'Orders', n), mk('revenue', 'Revenue', fmtCr), mk('qty', 'Qty', n)],
+    };
+  }, [dailyToYesterday]);
 
   return (
     <div style={{ display:'flex', flexDirection:'column', gap:14, minWidth:0, maxWidth:'100%' }}>
@@ -472,7 +597,37 @@ export default function OverviewPage({ data, filters, goto, drillTo }) {
 
       {/* ── Overall KPI Section — headline cards + funnel breakdowns (revenue in Cr) ── */}
       <KpiSection title="Overall KPI Section">
-        <div style={KROW}>
+        <div className="kpi-grid" style={KROW}>
+          {/* Storefront traffic. Comes from the page-view stream, not orders, so
+              it moves with the DATE range only — the tooltip says so, because a
+              card that ignores the channel filter beside cards that don't would
+              otherwise read as a bug. */}
+          {dau && (
+            <StatCard label="Daily Active Users" value={kmt(dau.total)} accent="#0891b2"
+                      sub={dau.split
+                        ? `PW Store ${kmt(dau.split.pwStore.total)} · Shopify ${kmt(dau.split.shopify.total)}`
+                        : `${dau.days} days`}
+                      title={`Daily Active Users — ${dau.scope || 'PW Store + Shopify'}
+Total ${full(dau.total)} over ${dau.days} days
+${dau.split ? `
+Bifurcation over this window:
+  PW Store  ${full(dau.split.pwStore.total)}
+  Shopify   ${full(dau.split.shopify.total)}
+
+Latest day (${dau.split.latestDate}):
+  PW Store  ${full(dau.split.pwStore.latest)}
+  Shopify   ${full(dau.split.shopify.latest)}
+` : ''}
+Peak day ${full(dau.peak)} on ${dau.peakDate}
+
+This is a total of DAILY actives, so one visitor on two days counts
+twice. PW Store and Shopify are separate traffic streams, so their
+sum also double-counts anyone who used both on the same day.
+
+Site traffic, not orders. It follows the DATE filter, and the CHANNEL
+filter when you pick PW Store or Shopify alone; other filters do not
+apply to page views.`}/>
+          )}
           <StatCard label="Total Orders"  value={kmt(m.orders)}       accent="#4f46e5" sub={wowSub(wow.orders)} title={`Total Orders
 ${full(m.orders)}`}/>
           <StatCard label="Total Revenue" value={fmtCr(m.rev)}        accent="#16a34a" sub={wowSub(wow.revenue)} title={`Total Revenue
@@ -513,7 +668,7 @@ ${full(m.qty)}`}/>
 
       {/* ── Order economics. Total Qty lives in the headline row above. ── */}
       <KpiSection>
-        <div style={KROW}>
+        <div className="kpi-grid" style={KROW}>
           <StatCard label="Total Line Item"   value={kmt(m.lines)} title={`Total Line Item
 ${full(m.lines)}`}/>
           <StatCard label="ASP"               value={fmtCr(m.asp)} title={`ASP
@@ -524,7 +679,7 @@ ${fullMoney(m.aov)}`}/>
 ${full(m.cod)} COD orders`}/>
           <StatCard label="Prepaid %"         value={pct(prepaidPct)} title={`Prepaid %
 ${full(prepaidOrders)} prepaid orders`}/>
-          <StatCard label="Shipping Charges"  value={fmtCr(m.delCharges)} title={`Shipping Charges
+          <StatCard label="Shipping Income"   value={fmtCr(m.delCharges)} title={`Shipping Income
 ${fullMoney(m.delCharges)}`}/>
         </div>
       </KpiSection>
@@ -556,7 +711,8 @@ ${fullMoney(m.delCharges)}`}/>
         {/* DoD & WoW is only three rows, so this column came up short beside
             the eight-row channel card. Order Category fills that gap. */}
         <div style={{ display:'flex', flexDirection:'column', gap:16, minWidth:0 }}>
-          <DeltaTable rows={deltaRows}/>
+          <DeltaTable delta={deltaRows}/>
+          <FunnelTable funnel={data.funnel} goto={goto}/>
           {ocRows.length > 0 && (
             <DataTable
               title="🏬 Revenue by Order Category"
@@ -578,6 +734,29 @@ ${fullMoney(m.delCharges)}`}/>
           )}
         </div>
       </div>
+
+      {/* ── Product material type — full width: eight columns do not fit in the
+             half-width column above without the numbers colliding. ── */}
+      {mtRows.length > 0 && (
+        <DataTable
+          title="🧾 Product Material Type"
+          data={mtRows}
+          searchable={false}
+          columns={[
+            { key:'name',     label:'Product Material Type', bold:true, w:220 },
+            { key:'orders',   label:'Orders',   right:true, render:v=>(v||0).toLocaleString('en-IN') },
+            { key:'lines',    label:'Line Items', right:true, render:v=>(v||0).toLocaleString('en-IN') },
+            { key:'qty',      label:'Qty',      right:true, render:v=>Math.round(v||0).toLocaleString('en-IN') },
+            { key:'revenue',  label:'Revenue',  right:true, render:v=>fmt(v) },
+            { key:'revShare', label:'Rev %',    right:true, render:v=>`${(v||0).toFixed(2)}%` },
+            { key:'aov',      label:'AOV',      right:true, render:v=>fmt(v) },
+            { key:'asp',      label:'ASP',      right:true, render:v=>fmt(v) },
+          ]}
+          footer={mtTotal}
+          filename="product_material_type"
+          maxH={420}
+        />
+      )}
 
       {/* ── Trend (full width; the Status Funnel beside it was removed, and with
              it the click-to-drill-by-status plumbing it was the only trigger for.

@@ -36,7 +36,7 @@ An internal, leadership-facing **read-only analytics dashboard** over PhysicsWal
              │  read-only SELECT (Trino protocol, TLS)         │  HTTPS (outbound)
              ▼                                                  ▼
         [ Trino  cdp catalog ]                            [ Groq LLM API ]
-        trino-data-replica-1.penpencil.co (internal)      (AI assistant only)
+        <TRINO_HOST> (internal)      (AI assistant only)
 ```
 
 ## 3. Components (high level)

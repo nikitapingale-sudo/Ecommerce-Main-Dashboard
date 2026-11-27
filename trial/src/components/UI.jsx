@@ -147,7 +147,7 @@ export function KPI({ label, value, sub, color = '#4f46e5', icon, onClick, trend
         <div style={{ minWidth: 0, flex: 1 }}>
           <div style={{ fontSize: 11, color: 'var(--text3)', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{label}</div>
           {/* Full-width line — number never gets clipped now */}
-          <div style={{ fontFamily:'var(--serif)', fontSize: 22, fontWeight: 700, color: 'var(--text)', lineHeight: 1.2, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{value}</div>
+          <div className="kpi-value" style={{ fontFamily:'var(--serif)', fontSize: 22, fontWeight: 700, color: 'var(--text)', lineHeight: 1.2, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>{value}</div>
           <div style={{ display:'flex', alignItems:'center', gap:6, marginTop:2, minWidth:0 }}>
             {trend !== undefined && trend !== null && (
               <span style={{ display:'inline-flex', alignItems:'center', gap:2, fontSize:10.5, fontWeight:700, flexShrink:0,
@@ -212,12 +212,12 @@ export function InsightBar({ items }) {
   if (!list.length) return null;
   const toneColor = t => t === 'bad' ? 'var(--red)' : t === 'good' ? 'var(--green)' : 'var(--accent)';
   return (
-    <div style={{ display:'flex', gap:9, flexWrap:'wrap', alignItems:'center',
+    <div className="insight-bar" style={{ display:'flex', gap:9, flexWrap:'wrap', alignItems:'center',
                   background:'var(--surface)', border:'1px solid var(--border)', borderRadius:'var(--r2)',
                   padding:'10px 14px', boxShadow:'var(--shadow)' }}>
       <span style={{ fontSize:11, fontWeight:800, color:'var(--text3)', textTransform:'uppercase', letterSpacing:'.06em' }}>💡 Insights</span>
       {list.map((it, i) => (
-        <span key={i} style={{ display:'inline-flex', alignItems:'center', gap:6, fontSize:12, color:'var(--text2)',
+        <span key={i} className="insight-pill" style={{ display:'inline-flex', alignItems:'center', gap:6, fontSize:12, color:'var(--text2)',
                                background:'var(--surface2)', border:'1px solid var(--border)', borderRadius:20, padding:'5px 12px' }}>
           {it.icon && <span>{it.icon}</span>}
           <b style={{ color: toneColor(it.tone), fontVariantNumeric:'tabular-nums' }}>{it.value}</b>

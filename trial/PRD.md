@@ -38,7 +38,7 @@ An internal, leadership-facing analytics dashboard that turns live order data (~
    Backend API  (Python, Dockerized)         ◀── must run inside PW network
         │  Trino SQL + in-memory aggregation (pandas)
         ▼
-   Trino  (trino-data-replica-1.penpencil.co, internal)
+   Trino  (<TRINO_HOST>, internal)
 ```
 - **Frontend:** React + Vite, static build, hosted on **Vercel** (done). Calls `/api/*` (same origin); Vercel forwards to the backend.
 - **Backend:** Python HTTP API (stdlib + pandas/numpy), containerized via the repo's `Dockerfile`. Loads the curated dataset into memory once and serves pre-aggregated JSON; also proxies the AI assistant to Groq.
@@ -62,7 +62,7 @@ An internal, leadership-facing analytics dashboard that turns live order data (~
 ## 8. Infrastructure request (what we need from DevOps)
 1. **An always-on Linux VM inside the PW network** with:
    - **≥ 2 GB RAM**, **Docker** installed
-   - **network access to Trino** (`trino-data-replica-1.penpencil.co:443`)
+   - **network access to Trino** (`<TRINO_HOST>:443`)
    - normal **outbound internet** (for the AI assistant + tunnel/proxy, if used)
 2. **Build & run the container** (one `docker build` + `docker run` — see `BACKEND-HOSTING.md`).
 3. **Expose over HTTPS at a stable URL** — Cloudflare Tunnel **or** an internal reverse-proxy subdomain (whatever matches PW standards).
@@ -72,7 +72,7 @@ An internal, leadership-facing analytics dashboard that turns live order data (~
 ```
 API_PREWARM=true
 API_ALLOWED_ORIGINS=https://pw-orders-live.vercel.app
-TRINO_HOST=trino-data-replica-1.penpencil.co
+TRINO_HOST=<TRINO_HOST>
 TRINO_PORT=443
 TRINO_USER=<user>
 TRINO_PASSWORD=<password>

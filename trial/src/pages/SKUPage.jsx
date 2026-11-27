@@ -26,6 +26,13 @@ export default function SKUPage({ data, filters }) {
     return { top10: top10, n80: n };
   }, [skuData, data]);
 
+  // The SKU table is fetched after the core bundle. Showing the page with an
+  // empty list would report "0% of revenue from the top 10 SKUs", which is a
+  // wrong number rather than a missing one.
+  if (!skuData.length && data.extrasPending) {
+    return <div style={{ padding:40, textAlign:'center', color:'var(--text3)' }}>Loading the SKU table…</div>;
+  }
+
   return (
     <div style={{ display:'flex', flexDirection:'column', gap:18 }}>
       <InsightBar items={[

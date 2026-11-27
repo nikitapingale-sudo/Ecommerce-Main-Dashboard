@@ -195,7 +195,12 @@ const RULES = [
     const r = m.rtoRate || 0;
     // Prefer the RTO bucket's own revenue over any per-order estimate — the
     // status breakdown already carries the exact value that came back.
-    const row = find(by.orderStatus, 'RTO/Lost') || find(by.itemStatus, 'RTO/Lost');
+    // Order status still carries the combined RTO/Lost bucket; item status was
+    // split into RTO / Returned / Lost (11 Sep 2026), so check the new name too.
+    const row = find(by.orderStatus, 'RTO')
+             || find(by.orderStatus, 'RTO/Lost')
+             || find(by.itemStatus, 'RTO')
+             || find(by.itemStatus, 'RTO/Lost');
     const val = row ? row.revenue : null;
     return {
       id: 'rto-rate', group: G_FUL,

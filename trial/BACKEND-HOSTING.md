@@ -5,7 +5,7 @@ PhysicsWallah's network**, expose it over **HTTPS** with a **stable URL**, so th
 Vercel frontend (`https://pw-orders-live.vercel.app`) shows live data 24/7 — independent
 of anyone's laptop.
 
-Why internal: the API queries **Trino at `trino-data-replica-1.penpencil.co` (private
+Why internal: the API queries **Trino at `<TRINO_HOST>` (private
 `10.x` IP)**, which is only reachable from inside the PW network. A public PaaS (Render,
 etc.) cannot connect — so the host must be a PW-network machine.
 
@@ -15,7 +15,7 @@ etc.) cannot connect — so the host must be a PW-network machine.
 - Linux VM / container host **inside the PW network** (an internal VM, or EC2 in PW's VPC).
 - **Always-on**, **≥ 2 GB RAM** (holds the ~860k-row dataset in memory).
 - **Docker** installed.
-- Can reach Trino — verify: `curl -m5 -k https://trino-data-replica-1.penpencil.co:443` should connect.
+- Can reach Trino — verify: `curl -m5 -k https://<TRINO_HOST>:443` should connect.
 - Outbound internet (for the chatbot's Groq calls + the tunnel, if used).
 
 ## 2. Get the code & build
@@ -30,7 +30,7 @@ docker build -t pw-orders-api .
 docker run -d --name pw-orders-api --restart=always -p 8000:8000 \
   -e API_PREWARM=true \
   -e API_ALLOWED_ORIGINS="https://pw-orders-live.vercel.app" \
-  -e TRINO_HOST="trino-data-replica-1.penpencil.co" \
+  -e TRINO_HOST="<TRINO_HOST>" \
   -e TRINO_PORT="443" \
   -e TRINO_USER="<trino_user>" \
   -e TRINO_PASSWORD="<trino_password>" \

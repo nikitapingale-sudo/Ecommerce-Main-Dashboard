@@ -14,12 +14,16 @@ import EcomWallahPage from './pages/EcomWallahPage';
 import CouponsPage from './pages/CouponsPage';
 import ComponentSummaryPage from './pages/ComponentSummaryPage';
 import ObservationsPage from './pages/ObservationsPage';
+import TargetsPage from './pages/TargetsPage';
+import FunnelPage from './pages/FunnelPage';
 import ChatWidget from './components/ChatWidget';
+import { isHidden } from './hiddenPages';
+import { needsFor, ALL_PARTS } from './pageNeeds';
 import { fetchSummary, buildFilterOptions, EMPTY_BUNDLE, DEFAULT_LINE_STATUS_EXCLUDE, DEFAULT_DATE_FROM, DEFAULT_DATE_TO, isDefaultWindow, dateToLabel, sameSet } from './utils/dataEngine';
 
 const DEFAULT_FILTERS = {
-  // Opens on 1 Apr 2026 -> today. The upper bound is stored open and shown as
-  // today's date; it must not be stamped — see DEFAULT_DATE_TO.
+  // Opens on 1 Apr 2026 -> yesterday. Today is left out on purpose: it is only
+  // part-reported when you look at it. See DEFAULT_DATE_TO.
   dateFrom:DEFAULT_DATE_FROM, dateTo:DEFAULT_DATE_TO,
   deliveryDateFrom:'', deliveryDateTo:'',
   refundedDateFrom:'', refundedDateTo:'',
@@ -37,6 +41,7 @@ const PAGE_LABELS = {
   channels:'📡 Channels', products:'📚 Products', coupons:'🎟️ Coupons',
   skusummary:'🧾 SKU Level Summary', components:'🧩 Component Level Summary',
   geographic:'🗺️ Geographic', observations:'🔎 Observations',
+  targets:'🎯 Target vs Achieved', funnel:'🔻 PW Store Funnel Analysis',
   rawdata:'📋 Raw Data',
 };
 
@@ -46,6 +51,8 @@ const PAGE_EYEBROW = {
   products:'CATEGORY DRILL-DOWN', coupons:'PROMO PERFORMANCE', rawdata:'ORDER-LEVEL DATA',
   skusummary:'SKU-LEVEL SUMMARY', components:'BUNDLE COMPONENT BREAKDOWN',
   observations:'WHAT THE DATA IS TELLING US',
+  targets:'FY27 PLAN VS ACTUAL',
+  funnel:'STOREFRONT JOURNEY & CONVERSION',
 };
 
 function StateMsg({ title, sub, spinner, action, tone }) {
@@ -72,10 +79,15 @@ function StateMsg({ title, sub, spinner, action, tone }) {
 }
 
 export default function App({ userEmail, onLogout }) {
-  const [page, setPage] = useState('overview');
+  const [rawPage, setRawPage] = useState('overview');
+  // A hidden page is never shown, even if something still links to it.
+  const page = isHidden(rawPage) ? 'overview' : rawPage;
+  const setPage = useCallback((id) => { if (!isHidden(id)) setRawPage(id); }, []);
   const [menuOpen, setMenuOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
-  const [theme, setTheme] = useState(() => localStorage.getItem('pw_theme') || 'warm');
+  // Opens on the Day theme. A returning visitor keeps whatever they picked —
+  // this only decides what a first visit looks like.
+  const [theme, setTheme] = useState(() => localStorage.getItem('pw_theme') || 'light');
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -93,36 +105,106 @@ export default function App({ userEmail, onLogout }) {
   const reqId = useRef(0);
   const firstLoad = useRef(true);
 
-  const load = useCallback((flt) => {
+  // Each response carries only the dimensions its page asked for, so `by` must
+  // be UNIONED across responses rather than replaced — otherwise opening a
+  // second page would drop the first page's dimensions from the bundle.
+  // Later (fresher) values win on conflict.
+  const mergeBy = (prev, next) => (
+    (prev.by || next.by) ? { by: { ...(prev.by || {}), ...(next.by || {}) } } : {}
+  );
+
+  // Fetch ONLY what the page you are looking at actually draws.
+  //
+  // This used to be two stages: the page's parts, then eagerly the whole
+  // bundle so page switches would need no round trip. That prefetch turned out
+  // to cost more than it saved — it re-ran the row filter and every
+  // aggregation a second time for parts nobody had asked to see, and the two
+  // requests then competed for the same CPU, so the one the user was waiting
+  // on finished LATER than if it had run alone.
+  //
+  // Now a filter change computes one page's worth of work, and a page switch
+  // fetches that page's parts if they are not already in hand (usually a cache
+  // hit, so instant). You only ever pay for what you look at.
+  // What the bundle in hand actually contains: the filters it was built for,
+  // and which parts/dimensions arrived. A page switch must refetch when the
+  // filters have moved on even if the part is present, or it would render the
+  // PREVIOUS filter's numbers under the new filter chips.
+  //
+  // Declared BEFORE `load`, which lists noteLoaded as a dependency: a `const`
+  // is in the temporal dead zone until its line runs, so having these below
+  // threw "Cannot access 'noteLoaded' before initialization" during render and
+  // blanked the whole page. Valid syntax, so the build never complained.
+  const have = useRef({ key: null, parts: new Set(), dims: new Set() });
+
+  const noteLoaded = useCallback((flt, need) => {
+    const key = JSON.stringify(flt);
+    if (have.current.key !== key) have.current = { key, parts: new Set(), dims: new Set() };
+    need.parts.forEach(p => have.current.parts.add(p));
+    need.dims.forEach(d => have.current.dims.add(d));
+  }, []);
+
+  /** True when everything this page draws is already loaded for these filters. */
+  const isSatisfied = useCallback((flt, pageId) => {
+    if (JSON.stringify(flt) !== have.current.key) return false;
+    const need = needsFor(pageId);
+    return need.parts.every(p => have.current.parts.has(p))
+        && need.dims.every(d => have.current.dims.has(d));
+  }, []);
+
+  const load = useCallback((flt, pageId) => {
     const myReq = ++reqId.current;
+    const need = needsFor(pageId);
     setError(null);
     if (firstLoad.current) setLoading(true); else setBusy(true);
-    fetchSummary(flt)
-      .then(b => {
+    // `options` feeds the filter dropdowns and must come from the unfiltered
+    // set, so it is only worth asking for on the very first load.
+    const parts = firstLoad.current ? [...need.parts, 'options'] : need.parts;
+    fetchSummary(flt, parts.join(','), need.dims.join(','), (need.grans || []).join(','))
+      .then(next => {
         if (myReq !== reqId.current) return;           // ignore stale responses
-        setBundle(b);
+        // Merge OVER what is already held rather than replacing it: parts
+        // fetched for a page visited earlier stay usable, so going back to it
+        // does not refetch. `by` is unioned for the same reason — this
+        // response carries only this page's dimensions.
+        setBundle(b => ({
+          ...EMPTY_BUNDLE, ...b, ...next, ...mergeBy(b, next), extrasPending: false,
+        }));
         setLastUpdated(new Date());
         if (firstLoad.current) {
-          buildFilterOptions(b);                       // options from unfiltered set
-          setTotalOrders(b.metrics.orders);
+          buildFilterOptions(next);                    // options from unfiltered set
+          setTotalOrders(next.metrics.orders);
           firstLoad.current = false;
         }
         setLoading(false); setBusy(false);
+        // A snapshot answer is the FULL bundle, so everything is in hand.
+        noteLoaded(flt, Array.isArray(next.sku) && next.by && Object.keys(next.by).length > 15
+          ? { parts: ALL_PARTS, dims: Object.keys(next.by) }
+          : need);
       })
       .catch(err => {
         if (myReq !== reqId.current) return;
         setError(err.message || String(err)); setLoading(false); setBusy(false);
       });
-  }, []);
+  }, [noteLoaded]);
 
   // Initial load (unfiltered) — also populates the filter dropdowns.
-  useEffect(() => { load(DEFAULT_FILTERS); }, [load]);
+  useEffect(() => { load(DEFAULT_FILTERS, page); }, [load]);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Re-fetch whenever filters change (skip the very first render).
+  // Re-fetch whenever the filters change (skip the very first render).
   useEffect(() => {
     if (firstLoad.current) return;
-    load(filters);
-  }, [filters, load]);
+    load(filters, page);
+  }, [filters, load]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ...and when you switch page, but ONLY if that page needs something not
+  // already in hand for these filters. Revisiting a page you have already
+  // opened costs nothing; a new page fetches just its own parts, which the
+  // server usually answers from cache.
+  useEffect(() => {
+    if (firstLoad.current) return;
+    if (isSatisfied(filters, page)) return;
+    load(filters, page);
+  }, [page, load, isSatisfied]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const filtOrders = bundle.metrics.orders;
   const TOTAL = totalOrders;
@@ -167,6 +249,8 @@ export default function App({ userEmail, onLogout }) {
     const p = { data: bundle, filters, goto: setPage, drillTo };
     switch(page) {
       case 'observations': return <ObservationsPage {...p}/>;
+      case 'targets':    return <TargetsPage    {...p}/>;
+      case 'funnel':     return <FunnelPage     {...p}/>;
       case 'revenue':    return <RevenuePage    {...p}/>;
       case 'channels':   return <ChannelsPage   {...p}/>;
       case 'products':   return <ProductsPage   {...p}/>;
@@ -180,8 +264,11 @@ export default function App({ userEmail, onLogout }) {
     }
   };
 
+  // Height comes from .app-shell so it can use dvh: on a phone 100vh is the
+  // viewport with the URL bar HIDDEN, so a fixed 100vh puts the bottom of the
+  // page permanently behind the browser chrome.
   return (
-    <div style={{ display:'flex', height:'100vh', overflow:'hidden', background:'var(--bg)' }}>
+    <div className="app-shell" style={{ display:'flex', overflow:'hidden', background:'var(--bg)' }}>
       <Sidebar page={page} setPage={setPage}/>
 
       <div style={{ flex:1, display:'flex', flexDirection:'column', overflow:'hidden', minWidth:0 }}>
@@ -196,16 +283,16 @@ export default function App({ userEmail, onLogout }) {
             <div id="mob-menu-btn"/>
           </div>
 
-          <div style={{ flex:1, minWidth:0 }}>
-            <div style={{ fontSize:10, fontWeight:700, color:'var(--text3)', letterSpacing:'.12em', textTransform:'uppercase', marginBottom:1 }}>{PAGE_EYEBROW[page]}</div>
-            <div style={{ fontFamily:'var(--serif)', fontWeight:700, fontSize:20, color:'var(--text)', letterSpacing:'-0.01em' }}>{PAGE_LABELS[page]}</div>
+          <div className="app-titlewrap" style={{ flex:1, minWidth:0 }}>
+            <div className="app-eyebrow" style={{ fontSize:10, fontWeight:700, color:'var(--text3)', letterSpacing:'.12em', textTransform:'uppercase', marginBottom:1 }}>{PAGE_EYEBROW[page]}</div>
+            <div className="app-title" style={{ fontFamily:'var(--serif)', fontWeight:700, fontSize:20, color:'var(--text)', letterSpacing:'-0.01em' }}>{PAGE_LABELS[page]}</div>
           </div>
 
           {/* Global search (⌘K) */}
           {!loading && <GlobalSearch data={bundle} goto={setPage}/>}
 
           {/* Theme switcher */}
-          <div style={{ display:'flex', gap:2, background:'var(--surface2)', border:'1px solid var(--border)', borderRadius:8, padding:3, flexShrink:0 }}>
+          <div className="app-theme" style={{ display:'flex', gap:2, background:'var(--surface2)', border:'1px solid var(--border)', borderRadius:8, padding:3, flexShrink:0 }}>
             {[['light','☀️','Day'],['dark','🌙','Night'],['warm','🔥','Warm']].map(([t,ic,lbl]) => (
               <button key={t} onClick={() => setTheme(t)} title={lbl} style={{
                 padding:'4px 9px', borderRadius:6, fontSize:12, lineHeight:1,
@@ -217,20 +304,24 @@ export default function App({ userEmail, onLogout }) {
 
           {/* Updated timestamp */}
           <div className="hide-mobile" style={{ display:'flex', alignItems:'center', gap:6, fontSize:11.5, color:'var(--text3)', flexShrink:0 }}>
-            <span style={{ width:7, height:7, borderRadius:'50%', background: busy ? 'var(--yellow)' : 'var(--green)', boxShadow: busy?'0 0 0 3px rgba(217,119,6,.15)':'0 0 0 3px rgba(22,163,74,.15)' }}/>
-            {busy ? 'Updating…' : <>Updated <b style={{ color:'var(--text2)', fontWeight:600 }}>{updatedAt}</b></>}
+            {/* Amber while the detail tables are still coming in behind the
+                numbers already on screen — the page is usable, not stuck. */}
+            <span style={{ width:7, height:7, borderRadius:'50%', background: (busy || bundle.extrasPending) ? 'var(--yellow)' : 'var(--green)', boxShadow: (busy || bundle.extrasPending)?'0 0 0 3px rgba(217,119,6,.15)':'0 0 0 3px rgba(22,163,74,.15)' }}/>
+            {busy ? 'Updating…'
+              : bundle.extrasPending ? 'Loading detail tables…'
+              : <>Updated <b style={{ color:'var(--text2)', fontWeight:600 }}>{updatedAt}</b></>}
           </div>
 
           {/* FILTERS & PERIOD pill (opens the filter drawer) */}
-          <button onClick={() => setFilterOpen(true)} style={{
+          <button className="app-filter" onClick={() => setFilterOpen(true)} style={{
             display:'flex', alignItems:'center', gap:10, padding:'7px 13px', borderRadius:11, flexShrink:0,
             background:'var(--surface)', border:'1px solid var(--border)', boxShadow:'var(--shadow)', color:'var(--text)' }}>
             <SlidersHorizontal size={16} color="var(--accent)"/>
             <div style={{ textAlign:'left', lineHeight:1.2 }}>
               <div style={{ fontSize:9, fontWeight:700, color:'var(--text3)', letterSpacing:'.08em' }}>FILTERS & PERIOD</div>
               <div style={{ fontSize:12.5, fontWeight:700, color:'var(--text)' }}>
-                {/* An open upper bound reads as today — that is where the
-                    window actually ends. See dateToLabel. */}
+                {/* The default window ends yesterday; a cleared bound falls
+                    back to the same. See dateToLabel. */}
                 {(filters.dateFrom || filters.dateTo) ? `${filters.dateFrom||'…'} → ${dateToLabel(filters.dateTo)}` : 'All dates'}
                 {activeFilters > 0 && <span style={{ color:'var(--accent)' }}> · {activeFilters} active</span>}
               </div>
@@ -239,7 +330,7 @@ export default function App({ userEmail, onLogout }) {
           </button>
 
           {/* Avatar + logout menu */}
-          <div style={{ position:'relative', flexShrink:0 }}>
+          <div className="app-avatar" style={{ position:'relative', flexShrink:0 }}>
             <button onClick={() => setMenuOpen(o=>!o)} title={userEmail}
               style={{ width:34, height:34, borderRadius:'50%', background:'var(--accent-grad)', display:'flex', alignItems:'center', justifyContent:'center', fontWeight:800, fontSize:12, color:'#fff', textTransform:'uppercase' }}>
               {(userEmail || 'PW').slice(0,2)}
@@ -273,6 +364,42 @@ export default function App({ userEmail, onLogout }) {
             dateBounds={{ minDate: bundle.meta.minDate, maxDate: bundle.meta.maxDate }}
           />
           <div className="page-scroll" style={{ flex:1, overflowY:'auto', padding:'16px 18px', position:'relative', minWidth:0 }}>
+            {/* The backend now serves what it could load rather than failing
+                outright when one month is unreadable at source. That is only
+                safe if the gap is impossible to miss — a missing month would
+                otherwise read as a month of zero sales. */}
+            {!loading && !error && !!(bundle.meta?.missingWindows || []).length && (
+              <div style={{ marginBottom:12, padding:'10px 13px', borderRadius:'var(--r)',
+                            background:'var(--red-bg)', border:'1px solid var(--red)',
+                            color:'var(--text)', fontSize:12 }}>
+                <b>Some data is missing.</b> The source could not be read for{' '}
+                {bundle.meta.missingWindows.map(w => `${w.from} → ${w.to}`).join(', ')}
+                . Every figure below excludes that period, so totals covering it are understated.
+                It is a fault on the data platform, not a filter you have set — retry later, or
+                narrow the date range to avoid it.
+              </div>
+            )}
+            {/* Live backend unreachable -> dataEngine served the last PUBLISHED
+                snapshot instead of failing. The figures below are real but they
+                are the UNFILTERED view, so this must be stated plainly: showing
+                them silently under the user's filter would be a quiet lie. */}
+            {!loading && !error && bundle._stale && (
+              <div style={{ marginBottom:12, padding:'10px 13px', borderRadius:'var(--r)',
+                            background:'var(--yellow-bg)',
+                            border:'1px solid var(--yellow)',
+                            color:'var(--text)', fontSize:12 }}>
+                <b>Showing the last published data{bundle._stale.at ? ` (to ${bundle._stale.at})` : ''}.</b>{' '}
+                {bundle._stale.applied
+                  ? <>The live backend could not be reached, so this is the pre-built copy of
+                     your filter. The figures ARE filtered as you asked — they are simply as
+                     of the last publish rather than live.</>
+                  : <>The live backend could not be reached and no pre-built copy of this
+                     filter exists, so your filters are <b>not</b> applied — these are the
+                     full, unfiltered figures.</>}
+                {' '}This happens when the dashboard host is off or off the VPN.
+                <span style={{ color:'var(--text3)' }}> ({bundle._stale.why})</span>
+              </div>
+            )}
             {loading
               ? <StateMsg title="Loading orders from Trino…" sub="First load fetches the full dataset into the API (can take ~a minute); filtering after that is fast." spinner/>
               : error

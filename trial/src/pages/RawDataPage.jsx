@@ -35,7 +35,7 @@ export default function RawDataPage({ data, filters }) {
     <div style={{ display:'flex', flexDirection:'column', gap:16 }}>
       <div style={{ display:'flex', alignItems:'center', gap:10 }}>
         <SearchBox value={search} onChange={setSearch} width={460}
-          placeholder="Search order no, customer, product, SKU… (searches all matching rows)"/>
+          placeholder="Search order no, product, SKU… (searches all matching rows)"/>
         <span style={{ fontSize:12, color:'var(--text3)', marginLeft:'auto' }}>
           {loading ? 'Loading…'
             : `Showing ${rows.length.toLocaleString()} of ${total.toLocaleString()} matching rows · use Export for all`}
@@ -53,7 +53,6 @@ export default function RawDataPage({ data, filters }) {
           { key:'order_date', label:'Date', bold:true },
           { key:'vco_external_order_number', label:'Order No', bold:true },
           { key:'unique_id', label:'Unique ID' },
-          { key:'vco_customer_name', label:'Customer' },
           { key:'vco_channel_name', label:'Channel' },
           { key:'vco_brand', label:'Brand' },
           { key:'parent_name', label:'Category' },

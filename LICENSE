@@ -1,0 +1,11 @@
+Copyright (c) 2026 Physics Wallah Limited. All rights reserved.
+
+PW Orders Intelligence Hub — proprietary and confidential.
+
+This software and its source code are the property of Physics Wallah Limited
+and are provided for internal use by authorised Physics Wallah staff only.
+No part of it may be copied, modified, distributed, published, sublicensed or
+used outside Physics Wallah without prior written permission.
+
+Third-party open-source components are used under their own licences, which
+are listed in package-lock.json and scripts/requirements.txt.

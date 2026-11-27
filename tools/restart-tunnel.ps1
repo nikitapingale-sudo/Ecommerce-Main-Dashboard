@@ -43,13 +43,25 @@ try {
 }
 
 # ── 1. Kill any tunnel already running, so we do not leave orphans ──────────
+# Stop-Process returns before the process has actually exited, and the old
+# tunnel keeps its log file open until it does — so wait for it, or step 2's
+# delete fails with "being used by another process" and the whole run aborts.
 Get-Process cloudflared -ErrorAction SilentlyContinue | ForEach-Object {
     Say "  stopping an existing cloudflared (pid $($_.Id))" 'DarkGray'
     try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch {}
+    try { Wait-Process -Id $_.Id -Timeout 15 -ErrorAction Stop } catch {}
 }
 
 # ── 2. Start the tunnel ─────────────────────────────────────────────────────
-if (Test-Path $logFile) { Remove-Item $logFile -Force }
+# Retry the delete anyway: the handle can linger a moment past process exit.
+foreach ($i in 1..10) {
+    if (-not (Test-Path $logFile)) { break }
+    try { Remove-Item $logFile -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 500 }
+}
+if (Test-Path $logFile) {
+    Say '  could not clear the old tunnel log; using a fresh one' 'DarkGray'
+    $logFile = Join-Path $env:TEMP ("pw-tunnel-{0}.log" -f $PID)
+}
 Say 'Starting a new quick tunnel...' 'Cyan'
 Start-Process -FilePath $exe `
               -ArgumentList 'tunnel', '--url', 'http://127.0.0.1:8000', '--no-autoupdate' `
@@ -84,8 +96,30 @@ foreach ($i in 1..10) {
         if ($r.StatusCode -eq 200) { $ok = $true; break }
     } catch { Start-Sleep -Seconds 3 }
 }
-if (-not $ok) { Say '  tunnel did not answer in time - check the log above.' 'Red'; exit 1 }
-Say '  tunnel -> backend OK' 'Green'
+
+if (-not $ok) {
+    # This check failing does NOT mean the tunnel is dead. The corporate
+    # resolver on this machine often never picks up a fresh *.trycloudflare.com
+    # name, while public DNS has it immediately — and it is VERCEL that has to
+    # resolve it, not this laptop. Treating that as fatal aborted the whole
+    # recovery and left the dashboard on the old, dead hostname.
+    # So: only give up if the tunnel never registered with Cloudflare. If it
+    # did, carry on and let the public check at step 7 be the real verdict.
+    $registered = Select-String -Path $logFile -Pattern 'Registered tunnel connection' -Quiet
+    $publicDns  = $false
+    try { $publicDns = [bool](Resolve-DnsName -Name ([uri]$url).Host -Server 1.1.1.1 -Type A -ErrorAction Stop) } catch {}
+
+    if (-not $registered) {
+        Say '  tunnel never registered with Cloudflare - check the log above.' 'Red'
+        if (Test-Path $logFile) { Get-Content $logFile -Tail 15 }
+        exit 1
+    }
+    Say '  this machine cannot resolve the new hostname (corporate DNS).' 'Yellow'
+    Say ("  but the tunnel IS registered{0} - continuing; step 7 is the real test." -f `
+         $(if ($publicDns) { ' and public DNS resolves it' } else { '' })) 'Yellow'
+} else {
+    Say '  tunnel -> backend OK' 'Green'
+}
 
 # ── 5. Rewrite vercel.json, WITHOUT a byte-order mark ────────────────────────
 # Vercel rejects vercel.json if it starts with a BOM, and PowerShell's

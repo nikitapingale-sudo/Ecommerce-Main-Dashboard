@@ -9,7 +9,7 @@ Hi <name>,
 
 I've built an internal **Orders Intelligence dashboard** for leadership visibility. The frontend is already live on Vercel; I now need a place to run its **backend API 24/7** so the dashboard works for everyone without depending on my laptop.
 
-**Why it needs to run inside our network:** the API reads from **Trino** (`trino-data-replica-1.penpencil.co`, internal IP), which is only reachable from inside the PW network — so a public cloud host can't be used.
+**Why it needs to run inside our network:** the API reads from **Trino** (`<TRINO_HOST>`, internal IP), which is only reachable from inside the PW network — so a public cloud host can't be used.
 
 **The ask (≈10 minutes for someone with server access):**
 1. A small **always-on Linux VM** — **≥ 2 GB RAM**, **Docker** installed, with **network access to Trino** and outbound internet.

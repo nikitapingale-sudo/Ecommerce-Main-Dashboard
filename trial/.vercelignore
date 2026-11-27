@@ -9,3 +9,9 @@ logs/
 *.log
 __pycache__/
 .env.development
+
+# DuckDB fastpath artifacts (scripts/fastpath.py). 44 MB of Parquet the browser
+# never requests — it was being uploaded to the CDN on every deploy, tripling
+# the payload and making the upload itself a failure point (a Vercel 500 killed
+# the 7 Oct deploy mid-upload). Backend-only: it is read from local disk.
+public/data/parquet/

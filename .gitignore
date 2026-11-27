@@ -9,3 +9,24 @@ trial/scripts/daily_report_*.csv
 trial/scripts/_*.txt
 trial/scripts/_*.json
 trial/scripts/sheet1_*.csv
+
+.vercel
+
+# Claude Code project settings record local commands and URLs (security review F-15).
+.claude/settings.json
+
+# Security review F-04: raw order dumps must never be committed again.
+# (Written only by the legacy scripts/dbm.js generator, which nothing uses.)
+trial/src/data.js
+trial/src/data.backup.js
+
+# Downloaded binary, not authored (ngrok tunnel).
+tools/ngrok.exe
+
+# Generated data and local state - rebuilt by refresh, never committed.
+trial/public/data/parquet/
+trial/public/data/f/
+trial/scripts/.b2b_sheet_hwm
+trial/scripts/.b2b_sheet_last_good.csv.gz
+trial/scripts/*.prof
+trial/scripts/daily_report_*.html

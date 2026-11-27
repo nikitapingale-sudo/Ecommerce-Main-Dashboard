@@ -23,8 +23,10 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import smtplib
 import sys
+import time
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
@@ -37,25 +39,32 @@ TIMEOUT = int(os.environ.get("REPORT_TIMEOUT", "600"))
 # ── Which parent categories roll up into each of the two "top 10" tables ──────
 # Taken from the parent_name values the dataset actually carries. Anything not
 # listed here still counts in every total; it just does not get its own table.
+# Parent categories that ARE publication books.
+#
+# "KG to 8th" was in this set and should not have been: it holds no publication
+# books at all — Kids' Books (Rs 404.7 L), Activity Kits (Rs 251.5 L), STEM Kits
+# and Strategy Games. That is why "Kids First Library Box Set of 10 Board Books"
+# was ranking in Top 10 Publication Books. Removing it takes Rs 664.6 L of kids
+# and activity product out of the publication figures, where it never belonged.
+#
+# The MedEd note families below are publication books too, and the set used to
+# include only two of them ("Set Of 19 Books", "4th Year Notes") while leaving
+# 1st/2nd/3rd Year Notes, PYQ, FARRE and BDS FARRE out — an inconsistency, not a
+# decision. They are all included now so the family is treated as one.
 PUBLICATION_PARENTS = {
     "UG Entrance Exams", "PG/Govt Entrance Exams", "School Prep Books",
-    "KG to 8th", "Olympiad Books", "Set Of 19 Books", "4th Year Notes",
+    "Olympiad Books",
+    # MedEd / MBBS / BDS notes
+    "Set Of 19 Books", "1st Year Notes", "2nd Year Notes", "3rd Year Notes",
+    "4th Year Notes", "PYQ", "FARRE", "BDS FARRE",
 }
 STATIONERY_PARENTS = {"Stationery", "Merchandise", "Gurukulam Goodies"}
 
-# ── Target categories → the materialType values that roll into them ──────────
-# "Publication books" is Authored + Non Authored together. Material types not
-# listed here (Non-Ecommerce, Pi Devices, Goodies/Kit, Unknown) carry no target,
-# so they are reported separately rather than silently inflating an achievement.
-TARGET_MAP = [
-    ("Publication books", {"Authored", "Non Authored"}),
-    ("Modules",           {"Modules"}),
-    ("Kids Books",        {"Kids/Primary Books"}),
-    ("Experiment kit",    {"Experiment Kits"}),
-    ("Merchandise",       {"PW Merchandise"}),
-    ("Stationery",        {"PW Stationery"}),
-]
-TARGETS_FILE = os.path.join(HERE, "targets.csv")
+# Target categories, the material types that roll into them, and the targets.csv
+# reader all live in targets.py — the dashboard's Target vs Achieved page reads
+# the very same definitions, so the emailed figure and the on-screen figure
+# cannot drift apart.
+from targets import TARGET_MAP, TARGETS_FILE, load_targets  # noqa: E402
 
 REQUIRED_ENV = ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD", "REPORT_TO")
 
@@ -81,8 +90,60 @@ def fetch(kind, filters):
         return json.load(r)
 
 
+# Line/item statuses the DASHBOARD hides by default. Must stay identical to
+# DEFAULT_LINE_STATUS_EXCLUDE in src/utils/dataEngine.js — that is the source of
+# truth for what "the dashboard shows" means.
+#
+# This report used to send only the dates, so it counted cancelled, refunded and
+# returned lines that nobody sees on screen. The emailed figure was therefore
+# always higher than the dashboard, and the gap widened as a day settled and
+# cancellations landed: on 2026-09-03 the two agreed to 0.2% on the freshest day
+# but differed by 9.2% of revenue and 13.3% of orders two days back, and by
+# 4.6% of revenue MTD. Every window the report asks for now carries the same
+# exclusions, so the mail and the dashboard answer the same question.
+#
+# The list is READ from dataEngine.js, not copied. A hand copy drifted: the
+# dashboard added RTO, Return - Shopify, Customer Return, Lost, Rejected and
+# Unfulfillable, this file kept the old seven, and on 2 Nov 2026 the mail showed
+# 2,912 Shopify+PW Store orders for 1 Nov against the dashboard's 2,370.
+# The literal below is only the fallback if the JS file cannot be parsed.
+_FALLBACK_LINE_STATUS_EXCLUDE = [
+    "Cancelled", "cancelled", "CANCELLED",
+    "Refunded",
+    "returned", "Returned",
+    "Shipped & Returned",
+    "RETURN", "Customer Return",
+    "Return - Shopify",
+    "RTO", "RTO - Shopify",
+    "Lost", "lost",
+    "rejected", "Rejected",
+    "unfulfillable", "Unfulfillable", "UNFULFILLABLE",
+]
+
+
+def _dashboard_line_status_exclude():
+    js = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "..", "src", "utils", "dataEngine.js")
+    try:
+        src = open(js, encoding="utf-8").read()
+        m = re.search(r"DEFAULT_LINE_STATUS_EXCLUDE\s*=\s*\[(.*?)\];", src, re.S)
+        body = re.sub(r"//[^\n]*", "", m.group(1))
+        vals = re.findall(r"'([^']*)'|\"([^\"]*)\"", body)
+        vals = [a or b for a, b in vals]
+        if vals:
+            return vals
+    except Exception as err:
+        print("[daily_report] could not read dashboard exclusions (%s); using fallback" % err,
+              file=sys.stderr)
+    return list(_FALLBACK_LINE_STATUS_EXCLUDE)
+
+
+DEFAULT_LINE_STATUS_EXCLUDE = _dashboard_line_status_exclude()
+
+
 def window(date_from, date_to):
-    return {"dateFrom": date_from, "dateTo": date_to}
+    return {"dateFrom": date_from, "dateTo": date_to,
+            "lineStatusesExclude": list(DEFAULT_LINE_STATUS_EXCLUDE)}
 
 
 # ── formatting ───────────────────────────────────────────────────────────────
@@ -370,14 +431,7 @@ def build(yest):
                              label="Product Type", totals=T_M)),
     ))
 
-    parts.append(side_by_side(
-        card("Yesterday — Category Summary (Publication Books)",
-             breakdown_table(subcat_rows(b_y, PUBLICATION_PARENTS),
-                             subcat_rows(b_d, PUBLICATION_PARENTS), label="Sub Cat Name")),
-        card("MTD — Category Summary (Publication Books)",
-             breakdown_table(subcat_rows(b_m, PUBLICATION_PARENTS), None,
-                             with_delta=False, label="Sub Cat Name")),
-    ))
+    # "Category Summary (Publication Books)" removed per request, both scopes.
 
     parts.append(side_by_side(
         card("Yesterday — Top 10 Publication Books",
@@ -472,7 +526,185 @@ CSV_COLUMNS = [
     # Target tracking. Appended rather than inserted so anything reading by
     # column position keeps working; the Apps Script reads by header name.
     "target_lakhs", "achieved_pct", "pace_pct",
+    # 1P order health (PW Store + Shopify). Only that section fills these.
+    "successful_orders", "successful_revenue_lakhs", "success_pct",
+    "cancelled_orders", "cancelled_pct", "rto_orders", "rto_pct",
+    "prepaid_orders", "prepaid_pct", "cod_orders", "cod_pct",
+    "successful_orders_change_pct", "successful_revenue_change_pct",
 ]
+
+
+# ── 1P order health (PW Store + Shopify) ─────────────────────────────────────
+# Added by request, 24 Nov 2026, from the data team's "Daily 1P order analysis"
+# query. It reads Trino directly rather than the dashboard dataset, because it
+# needs lines the dashboard deliberately drops (Shopify cancelled / RTO lines
+# are cut in SQL), and it takes PW Store from the store's own order tables
+# (cdp.store.gold_order_items), not Viniculum — so its PW Store totals will not
+# equal the dashboard's PW_Store channel. Rules, as the query writes them:
+#   * Both channels drop ABSOLUTE_ZERO / CASH / FOC payments.
+#   * Successful = PW Store: status not CANCELLED / RTO / REFUNDED /
+#                  CLOSED_BY_SYSTEM / FAILED / NULL
+#                  Shopify : item_status not CANCELLED / RTO / RETURN /
+#                  EXCHANGE / NULL
+#   * Payment   = PW Store: payment_source 'COD' -> COD, anything else Prepaid
+#                  Shopify : payment_mode PREPAID -> Prepaid, COD or
+#                  CASH_ON_DELIVERY -> COD
+#   * Every % is a share of that block's TOTAL orders.
+ORDER_HEALTH_SQL = """
+WITH store_items AS (
+    SELECT 'PW Store' AS channel, DATE(oi.created_at) AS order_date,
+        'S:' || split_part(oi.reference, '/', 1) AS order_key,
+        oi.net_price AS amount,
+        CASE WHEN oi.status = 'CANCELLED' THEN 'CANCELLED'
+             WHEN oi.status = 'RTO' THEN 'RTO'
+             WHEN oi.status IN ('REFUNDED','CLOSED_BY_SYSTEM','FAILED')
+               OR oi.status IS NULL THEN 'OTHER'
+             ELSE 'SUCCESSFUL' END AS status_bucket,
+        CASE WHEN c.payment_source = 'COD' THEN 'COD' ELSE 'PREPAID' END AS pay_bucket
+    FROM cdp.store.gold_order_items oi
+    LEFT JOIN cdp.store.silver_orders c ON c.id = oi.order_id
+    WHERE oi.organization_id IN ('5eb393ee95fab7468a79d189','63b52963e72e8b00186c11f3')
+      AND coalesce(oi.purchase_type, '') <> 'PLAN_ITEM'
+      AND coalesce(c.payment_source, '') NOT IN ('ABSOLUTE_ZERO', 'CASH', 'FOC')
+      AND c.status = 'RECEIVED'
+      AND oi.type <> 'SUPERBUNDLE'
+      AND oi.oms_provider NOT IN ('shopify','unicommerce')
+      AND oi.created_at >= DATE '{d_from}' AND oi.created_at < DATE '{d_to}'
+),
+-- DISTINCT guards against duplicate rows in the mview.
+shopify_raw AS (
+    SELECT DISTINCT p.order_name, p.line_item_id, p.net_value, p.item_status,
+           p.payment_mode, DATE(p.order_created_at) AS order_date
+    FROM cdp.mview.gold_dbt_shopify_order_items p
+    WHERE DATE(p.order_created_at) >= DATE '{d_from}'
+      AND DATE(p.order_created_at) <  DATE '{d_to}'
+      AND LOWER(coalesce(p.order_tags, '')) NOT LIKE '%migrate%'
+      AND coalesce(p.purchase_type, '') <> 'PLAN_ITEM'
+      AND coalesce(p.payment_mode, '') NOT IN ('ABSOLUTE_ZERO', 'CASH', 'FOC')
+      AND COALESCE(TRY(JSON_EXTRACT_SCALAR(p.pw_payment_data_json, '$.payment_mode')), '')
+              NOT IN ('ABSOLUTE_ZERO', 'CASH', 'FOC')
+),
+shopify_items AS (
+    SELECT 'Shopify' AS channel, order_date, 'H:' || order_name AS order_key,
+        net_value AS amount,
+        CASE WHEN item_status = 'CANCELLED' THEN 'CANCELLED'
+             WHEN item_status = 'RTO' THEN 'RTO'
+             WHEN item_status IN ('RETURN','EXCHANGE') OR item_status IS NULL THEN 'OTHER'
+             ELSE 'SUCCESSFUL' END AS status_bucket,
+        CASE WHEN payment_mode = 'PREPAID' THEN 'PREPAID'
+             WHEN payment_mode IN ('COD','CASH_ON_DELIVERY') THEN 'COD'
+             ELSE 'OTHER' END AS pay_bucket
+    FROM shopify_raw
+),
+all_items AS (SELECT * FROM store_items UNION ALL SELECT * FROM shopify_items)
+SELECT CAST(order_date AS varchar) AS d, channel,
+    COUNT(DISTINCT order_key)                                                  AS orders,
+    coalesce(SUM(amount), 0)                                                   AS revenue,
+    COUNT(DISTINCT CASE WHEN status_bucket = 'SUCCESSFUL' THEN order_key END)  AS succ_orders,
+    coalesce(SUM(CASE WHEN status_bucket = 'SUCCESSFUL' THEN amount END), 0)   AS succ_revenue,
+    COUNT(DISTINCT CASE WHEN status_bucket = 'CANCELLED' THEN order_key END)   AS cancelled,
+    COUNT(DISTINCT CASE WHEN status_bucket = 'RTO' THEN order_key END)         AS rto,
+    COUNT(DISTINCT CASE WHEN pay_bucket = 'PREPAID' THEN order_key END)        AS prepaid,
+    COUNT(DISTINCT CASE WHEN pay_bucket = 'COD' THEN order_key END)            AS cod
+FROM all_items
+GROUP BY 1, 2
+"""
+_OH_KEYS = ("orders", "revenue", "succ_orders", "succ_revenue",
+            "cancelled", "rto", "prepaid", "cod")
+OH_BLOCKS = (("1P (PW Store + Shopify)", ("PW Store", "Shopify")),
+             ("PW Store", ("PW Store",)),
+             ("Shopify", ("Shopify",)))
+
+
+def order_health_rows(yest):
+    """Yesterday and MTD order health for 1P, PW Store and Shopify.
+
+    Orders are counted per (date, channel) in SQL; an order's lines share one
+    created_at date and the PW Store / Shopify keys are prefixed, so summing
+    the daily distinct counts over a range is exact. Changes: Yesterday against
+    the day before, MTD against the same day range last month, as the rest of
+    the report does.
+
+    Never fatal: if Trino cannot be reached the section is skipped and the
+    rest of the report still goes out.
+    """
+    sys.path.insert(0, HERE)
+    try:
+        import dbm
+    except Exception as e:                       # pragma: no cover
+        say("  1P order health skipped (cannot import dbm: %s)" % e)
+        return []
+
+    mstart = yest.replace(day=1)
+    prev_mstart = (mstart - dt.timedelta(days=1)).replace(day=1)
+    days_in_prev = calendar.monthrange(prev_mstart.year, prev_mstart.month)[1]
+    prev_end = prev_mstart.replace(day=min(yest.day, days_in_prev))
+    dbd = yest - dt.timedelta(days=1)
+    d_from = min(prev_mstart, dbd)
+    d_to = yest + dt.timedelta(days=1)            # exclusive
+
+    # Up to 3 tries: the 15:00 scheduled run on 25 Nov 2026 dropped the section
+    # on a one-off Trino hiccup that a plain re-run did not hit.
+    data = None
+    for attempt in range(1, 4):
+        try:
+            cur = dbm.trino_prod_conn().cursor()
+            cur.execute(ORDER_HEALTH_SQL.format(d_from=d_from.isoformat(), d_to=d_to.isoformat()))
+            data = cur.fetchall()
+            break
+        except Exception as e:
+            say("  1P order health attempt %d failed (Trino: %s: %s)" % (attempt, type(e).__name__, e))
+            if attempt < 3:
+                time.sleep(20)
+    if data is None:
+        say("  1P order health SKIPPED after 3 attempts")
+        return []
+
+    # (date, channel) -> metrics
+    daily = {}
+    for r in data:
+        daily[(r[0], r[1])] = {k: float(v or 0) for k, v in zip(_OH_KEYS, r[2:])}
+
+    def total(channels, lo, hi):
+        out = dict.fromkeys(_OH_KEYS, 0.0)
+        for (d, ch), m in daily.items():
+            if ch in channels and lo.isoformat() <= d <= hi.isoformat():
+                for k in _OH_KEYS:
+                    out[k] += m[k]
+        return out
+
+    def pct(part, whole):
+        return round(part / whole * 100, 2) if whole else ""
+
+    rd = yest.isoformat()
+    rows = []
+    for scope, (lo, hi), (plo, phi) in (("Yesterday", (yest, yest), (dbd, dbd)),
+                                         ("MTD", (mstart, yest), (prev_mstart, prev_end))):
+        for rank, (label, chans) in enumerate(OH_BLOCKS, start=1):
+            m = total(chans, lo, hi)
+            p = total(chans, plo, phi)
+            so = delta(m["succ_orders"], p["succ_orders"]) if p["succ_orders"] else None
+            sr = delta(m["succ_revenue"], p["succ_revenue"]) if p["succ_revenue"] else None
+            n = m["orders"]
+            rows.append({
+                "report_date": rd, "section": "1P Order Health", "scope": scope,
+                "rank": rank, "entity": label,
+                "orders": int(n), "revenue_lakhs": round(m["revenue"] / 1e5, 2),
+                "successful_orders": int(m["succ_orders"]),
+                "successful_revenue_lakhs": round(m["succ_revenue"] / 1e5, 2),
+                "success_pct": pct(m["succ_orders"], n),
+                "cancelled_orders": int(m["cancelled"]), "cancelled_pct": pct(m["cancelled"], n),
+                "rto_orders": int(m["rto"]), "rto_pct": pct(m["rto"], n),
+                "prepaid_orders": int(m["prepaid"]), "prepaid_pct": pct(m["prepaid"], n),
+                "cod_orders": int(m["cod"]), "cod_pct": pct(m["cod"], n),
+                "successful_orders_change_pct": "" if so is None else round(so, 2),
+                "successful_revenue_change_pct": "" if sr is None else round(sr, 2),
+            })
+    y1p = rows[0]
+    say("  1P order health %s: %s orders, %s successful (%s%%), %s cancelled, %s RTO"
+        % (rd, num(y1p["orders"]), num(y1p["successful_orders"]), y1p["success_pct"],
+           num(y1p["cancelled_orders"]), num(y1p["rto_orders"])))
+    return rows
 
 
 def _tidy_rows(section, scope, cur_rows, prev_rows, report_date, limit=None,
@@ -544,23 +776,6 @@ def _mover_rows(section, cur_comp, prev_comp, report_date, rising, limit=12):
     } for i, (t, c, p, d) in enumerate(scored, 1)]
 
 
-def load_targets():
-    """{(category, 'YYYY-MM'): crores}. Missing file just means no target columns."""
-    if not os.path.exists(TARGETS_FILE):
-        say("no targets.csv - target columns will be blank")
-        return {}
-    import csv as _csv
-    out = {}
-    lines = [ln for ln in io.open(TARGETS_FILE, encoding="utf-8-sig")
-             if not ln.lstrip().startswith("/")]
-    for row in _csv.DictReader(lines):
-        try:
-            out[(row["category"].strip(), row["month"].strip())] = float(row["target_cr"])
-        except (KeyError, ValueError, TypeError):
-            continue
-    return out
-
-
 def target_rows(bundle_mtd, report_date, targets):
     """MTD actual against the month's target, per planning category.
 
@@ -624,7 +839,7 @@ def target_rows(bundle_mtd, report_date, targets):
     if untargeted:
         rows.append({
             "report_date": report_date.isoformat(), "section": "Target vs Achievement",
-            "scope": "MTD", "rank": 99, "entity": "(no target set)",
+            "scope": "MTD", "rank": 99, "entity": "(others - targets not mentioned in AOP)",
             "orders": "", "orders_change_pct": "",
             "revenue_lakhs": round(untargeted / 1e5, 2), "revenue_change_pct": "",
             "aov": "", "revenue_contribution_pct": "",
@@ -679,18 +894,32 @@ def build_csv(yest):
     b_d = fetch("summary", window(iso(dbd), iso(dbd)))
     say("fetching MTD        %s -> %s" % (iso(mstart), rd))
     b_m = fetch("summary", window(iso(mstart), rd))
+
+    # Same slice of the PREVIOUS month, so MTD can be compared like for like:
+    # 1-6 Sep against 1-6 Aug, not against the whole of August. Comparing a
+    # part-month against a full month would show a fake collapse every time.
+    prev_mstart = (mstart - dt.timedelta(days=1)).replace(day=1)
+    days_in_prev = calendar.monthrange(prev_mstart.year, prev_mstart.month)[1]
+    # Clamp: 1-31 Jan has no 31st counterpart in February.
+    prev_end = prev_mstart.replace(day=min(yest.day, days_in_prev))
+    say("fetching prev month %s -> %s (same day range)" % (iso(prev_mstart), iso(prev_end)))
+    b_pm = fetch("summary", window(iso(prev_mstart), iso(prev_end)))
+
     say("fetching components for the movers rows")
     c_y = (fetch("components", window(rd, rd)) or {}).get("components") or []
     c_d = (fetch("components", window(iso(dbd), iso(dbd))) or {}).get("components") or []
 
     my, md, mm = b_y["metrics"], b_d["metrics"], b_m["metrics"]
+    mp = b_pm["metrics"]
     T_Y = {"orders": my["orders"], "revenue": my["rev"]}
     T_D = {"orders": md["orders"], "revenue": md["rev"]}
     T_M = {"orders": mm["orders"], "revenue": mm["rev"]}
+    T_P = {"orders": mp["orders"], "revenue": mp["rev"]}
 
     rows = []
     # Headline, as its own section so Apps Script can read the KPI cards directly.
-    for scope, m, prev in (("Yesterday", my, md), ("MTD", mm, None)):
+    # MTD is compared against the SAME day range of the previous month.
+    for scope, m, prev in (("Yesterday", my, md), ("MTD", mm, mp)):
         do = delta(m["orders"], (prev or {}).get("orders", 0)) if prev else None
         dr = delta(m["rev"], (prev or {}).get("rev", 0)) if prev else None
         rows.append({
@@ -705,22 +934,25 @@ def build_csv(yest):
 
     rows += _tidy_rows("Channel Summary", "Yesterday", b_y["by"].get("channel"),
                        b_d["by"].get("channel"), rd, totals=T_Y, prev_totals=T_D)
-    rows += _tidy_rows("Channel Summary", "MTD", b_m["by"].get("channel"), None, rd, totals=T_M)
+    # Every MTD table now carries a delta against the same range last month.
+    rows += _tidy_rows("Channel Summary", "MTD", b_m["by"].get("channel"),
+                       b_pm["by"].get("channel"), rd, totals=T_M, prev_totals=T_P)
     rows += _tidy_rows("Product Type Summary", "Yesterday", b_y["by"].get("materialType"),
                        b_d["by"].get("materialType"), rd, totals=T_Y, prev_totals=T_D)
-    rows += _tidy_rows("Product Type Summary", "MTD", b_m["by"].get("materialType"), None, rd, totals=T_M)
-    rows += _tidy_rows("Category Summary - Publication Books", "Yesterday",
-                       subcat_rows(b_y, PUBLICATION_PARENTS), subcat_rows(b_d, PUBLICATION_PARENTS), rd)
-    rows += _tidy_rows("Category Summary - Publication Books", "MTD",
-                       subcat_rows(b_m, PUBLICATION_PARENTS), None, rd)
+    rows += _tidy_rows("Product Type Summary", "MTD", b_m["by"].get("materialType"),
+                       b_pm["by"].get("materialType"), rd, totals=T_M, prev_totals=T_P)
+    # "Category Summary - Publication Books" (both scopes) removed per request —
+    # the Top 10 below covers the same ground at the level people act on.
     rows += _tidy_rows("Top 10 Publication Books", "Yesterday",
                        sku_rows(b_y, PUBLICATION_PARENTS), sku_rows(b_d, PUBLICATION_PARENTS), rd, limit=10)
     rows += _tidy_rows("Top 10 Publication Books", "MTD",
-                       sku_rows(b_m, PUBLICATION_PARENTS), None, rd, limit=10)
+                       sku_rows(b_m, PUBLICATION_PARENTS), sku_rows(b_pm, PUBLICATION_PARENTS),
+                       rd, limit=10)
     rows += _tidy_rows("Top 10 Stationery & Merchandise", "Yesterday",
                        sku_rows(b_y, STATIONERY_PARENTS), sku_rows(b_d, STATIONERY_PARENTS), rd, limit=10)
     rows += _tidy_rows("Top 10 Stationery & Merchandise", "MTD",
-                       sku_rows(b_m, STATIONERY_PARENTS), None, rd, limit=10)
+                       sku_rows(b_m, STATIONERY_PARENTS), sku_rows(b_pm, STATIONERY_PARENTS),
+                       rd, limit=10)
     rows += _mover_rows("Inclined Products", c_y, c_d, rd, rising=True)
     rows += _mover_rows("Declined Products", c_y, c_d, rd, rising=False)
 
@@ -728,6 +960,12 @@ def build_csv(yest):
     if tgt:
         say("target tracking for %s: %d categories" % (yest.strftime("%b %Y"), len(tgt) - 1))
         rows += tgt
+
+    say("storefront traffic (daily active users)")
+    rows += dau_rows(b_y, b_m, rd, iso(dbd))
+
+    say("1P order health (PW Store + Shopify), straight from Trino")
+    rows += order_health_rows(yest)
 
     # How much of this day has actually landed. The mailer reads this and warns
     # rather than presenting a third of a day as if it were the whole day.
@@ -745,6 +983,74 @@ def build_csv(yest):
     if pct_done is not None:
         say("  %s holds %.0f%% of a settled day (%s orders vs a %s baseline)"
             % (rd, pct_done, num(actual), num(baseline)))
+    return rows
+
+
+def dau_rows(b_y, b_m, report_date, prev_date):
+    """Storefront traffic: yesterday, the day before, and the MTD daily average.
+
+    Traffic is site-wide page-view data, not orders — it carries no channel or
+    product breakdown, so it is reported as its own small section rather than
+    being mixed into the order tables. The API attaches it to the same bundles
+    the rest of the report already fetches, so this costs no extra call.
+    """
+    dy = (b_y or {}).get("dau") or {}
+    dm = (b_m or {}).get("dau") or {}
+    if not dy and not dm:
+        say("  no DAU in the bundle — traffic section skipped")
+        return []
+
+    # The page-view stream lags the order data by about a day, so on many
+    # mornings there is simply no row for `report_date` yet. dy["latest"] is
+    # then 0 — and the report went out saying the storefront had ZERO visitors,
+    # which reads as an outage rather than as data that has not landed. Fall
+    # back to the most recent day actually present and say which day it is.
+    series = {pt.get("date"): pt.get("users") for pt in (dm.get("series") or [])}
+    yest_users = dy.get("latest") or series.get(report_date)
+    as_of = report_date
+    if not yest_users:
+        earlier = sorted(d for d in series if d and d <= report_date)
+        if earlier:
+            as_of = earlier[-1]
+            yest_users = series.get(as_of)
+            say("  no DAU for %s yet (page views lag ~a day) — reporting %s instead"
+                % (report_date, as_of))
+
+    # The day-before figure comes from the MTD series, which spans both days.
+    # Anchored to whichever day we are actually reporting, not to report_date.
+    prev_of = None
+    earlier = sorted(d for d in series if d and d < as_of)
+    if earlier:
+        prev_of = earlier[-1]
+    prev_users = series.get(prev_of) if prev_of else None
+    if prev_users is None and as_of == report_date:
+        prev_users = series.get(prev_date)
+
+    chg = delta(yest_users, prev_users) if (yest_users and prev_users) else None
+    label = ("PW Store visitors" if as_of == report_date
+             else "PW Store visitors (to %s)" % as_of)
+    rows = [{
+        "report_date": report_date, "section": "Daily Active Users", "scope": "Yesterday",
+        "rank": 1, "entity": label,
+        "orders": int(yest_users or 0),
+        "orders_change_pct": "" if chg is None else round(chg, 2),
+        "revenue_lakhs": "", "revenue_change_pct": "",
+        # `aov` carries the day-before count so the sheet can show both without
+        # a new column; the Apps Script labels it, nothing infers meaning here.
+        "aov": int(prev_users or 0), "revenue_contribution_pct": "",
+        "qty": "", "qty_prev": "", "qty_diff": "",
+    }]
+    if dm.get("avg") is not None:
+        rows.append({
+            "report_date": report_date, "section": "Daily Active Users", "scope": "MTD",
+            "rank": 1, "entity": "PW Store visitors · daily average",
+            "orders": int(round(dm.get("avg") or 0)), "orders_change_pct": "",
+            "revenue_lakhs": "", "revenue_change_pct": "",
+            "aov": int(dm.get("peak") or 0), "revenue_contribution_pct": "",
+            "qty": int(dm.get("days") or 0), "qty_prev": "", "qty_diff": "",
+        })
+    say("  DAU: %s yesterday (prev %s), MTD daily avg %s"
+        % (num(yest_users or 0), num(prev_users or 0), num(dm.get("avg") or 0)))
     return rows
 
 

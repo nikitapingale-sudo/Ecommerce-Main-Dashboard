@@ -28,7 +28,11 @@ export default function CouponsPage({ data, filters }) {
   const bestRate = [...cs].filter(c => c.orders >= 50).sort((a, b) => b.successRate - a.successRate)[0];
 
   if (!cs.length) {
-    return <div style={{ padding:40, textAlign:'center', color:'var(--text3)' }}>No coupon-coded orders in the current filter.</div>;
+    // Coupon stats arrive after the core bundle, so an empty list here means
+    // "not here yet" as often as it means "none" — say which.
+    return <div style={{ padding:40, textAlign:'center', color:'var(--text3)' }}>
+      {data.extrasPending ? 'Loading coupon data…' : 'No coupon-coded orders in the current filter.'}
+    </div>;
   }
 
   return (

@@ -8,7 +8,8 @@ services:
     dockerfilePath: ./Dockerfile
     plan: standard
     healthCheckPath: /api/v1/health
-    autoDeploy: true
+    # No blind deploy on every push (security review F-25): releases are manual.
+    autoDeploy: false
     envVars:
       - key: API_PREWARM
         value: "true"

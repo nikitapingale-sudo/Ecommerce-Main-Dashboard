@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, X, Square } from 'lucide-react';
-import { answer, buildContext, SUGGESTIONS, recommendations } from '../utils/ecomwallah';
+import { offlineAnswer, buildContext, SUGGESTIONS, recommendations } from '../utils/ecomwallah';
 import { fmt, pct, chatLLMStream } from '../utils/dataEngine';
 
 export default function ChatWidget({ data }) {
@@ -43,7 +43,7 @@ export default function ChatWidget({ data }) {
 
     // If we already know the LLM is down, answer locally and skip the round-trip.
     if (llmDown) {
-      setMsgs(ms => [...ms, { role:'bot', text: answer(text, data) }]);
+      setMsgs(ms => [...ms, { role:'bot', text: offlineAnswer(text, data) }]);
       return;
     }
 
@@ -72,13 +72,13 @@ export default function ChatWidget({ data }) {
         });
       } else if (err.status === 503) {
         setLlmDown(true);                                          // no key -> offline mode
-        patchLast({ text: answer(text, data), streaming:false });
+        patchLast({ text: offlineAnswer(text, data), streaming:false });
       } else if (err.status === 429) {
         patchLast({ text: `⏳ ${err.message}`, streaming:false }); // rate limited — be explicit
       } else if (err.partial) {
         patchLast({ text: err.partial, streaming:false });         // keep what streamed
       } else {
-        patchLast({ text: answer(text, data), streaming:false });  // rule-based fallback
+        patchLast({ text: offlineAnswer(text, data), streaming:false });  // rule-based fallback
       }
     } finally {
       setBusy(false);
@@ -92,7 +92,7 @@ export default function ChatWidget({ data }) {
   return (
     <>
       {/* Floating button */}
-      <button onClick={() => setOpen(o => !o)} title="Ask EcomWallah" style={{
+      <button className="ew-fab" onClick={() => setOpen(o => !o)} title="Ask EcomWallah" style={{
         position:'fixed', right:26, bottom:84, zIndex:9600, width:58, height:58, borderRadius:'50%',
         background:'var(--accent-grad)', color:'#fff', display:'flex', alignItems:'center', justifyContent:'center',
         boxShadow:'0 8px 24px rgba(120,60,30,.4)', fontSize:24 }}>
@@ -101,7 +101,7 @@ export default function ChatWidget({ data }) {
 
       {/* Chat panel */}
       {open && (
-        <div style={{ position:'fixed', right:26, bottom:154, zIndex:9600, width:390, maxWidth:'92vw',
+        <div className="ew-panel" style={{ position:'fixed', right:26, bottom:154, zIndex:9600, width:390, maxWidth:'92vw',
                       height:560, maxHeight:'76vh', background:'var(--surface)', border:'1px solid var(--border)',
                       borderRadius:18, boxShadow:'var(--shadow2)', display:'flex', flexDirection:'column', overflow:'hidden' }}>
           {/* Header */}

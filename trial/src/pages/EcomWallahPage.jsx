@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, Sparkles } from 'lucide-react';
-import { answer, SUGGESTIONS, recommendations } from '../utils/ecomwallah';
-import { fmt, pct } from '../utils/dataEngine';
+import { offlineAnswer, buildContext, SUGGESTIONS, recommendations } from '../utils/ecomwallah';
+import { fmt, pct, chatLLMStream } from '../utils/dataEngine';
 
 export default function EcomWallahPage({ data }) {
   const m = data.metrics || {};
@@ -13,16 +13,44 @@ export default function EcomWallahPage({ data }) {
     }];
   });
   const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState('');
   const endRef = useRef(null);
 
-  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [msgs]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [msgs, status]);
 
-  const ask = (q) => {
+  const patchLast = (patch) => setMsgs(ms => {
+    const c = [...ms];
+    c[c.length - 1] = { ...c[c.length - 1], ...patch };
+    return c;
+  });
+
+  // This page used to answer ONLY from the offline rule engine, which cannot
+  // look anything up (it read "OR" out of "report" and answered with Odisha).
+  // It now asks the live AI — which queries the full dataset — like the chat
+  // bubble does, and drops to the labelled offline answer only if that fails.
+  const ask = async (q) => {
     const text = (q ?? input).trim();
-    if (!text) return;
-    const reply = answer(text, data);
-    setMsgs(ms => [...ms, { role: 'user', text }, { role: 'bot', text: reply }]);
+    if (!text || busy) return;
+    const history = msgs.slice(1).slice(-8);           // skip the welcome card
+    setMsgs(ms => [...ms, { role: 'user', text }, { role: 'bot', text: '' }]);
     setInput('');
+    setBusy(true);
+    setStatus('🧠 Analysing your question…');
+    try {
+      await chatLLMStream({
+        question: text, context: buildContext(data), history,
+        onStatus: (s) => setStatus(s),
+        onDelta: (full) => { setStatus(''); patchLast({ text: full }); },
+      });
+    } catch (err) {
+      if (err.status === 429) patchLast({ text: `⏳ ${err.message}` });
+      else if (err.partial) patchLast({ text: err.partial });
+      else patchLast({ text: offlineAnswer(text, data) });
+    } finally {
+      setBusy(false);
+      setStatus('');
+    }
   };
 
   return (
@@ -40,7 +68,7 @@ export default function EcomWallahPage({ data }) {
 
       {/* Messages */}
       <div style={{ flex:1, overflowY:'auto', display:'flex', flexDirection:'column', gap:12, padding:'4px 2px' }}>
-        {msgs.map((msg, i) => (
+        {msgs.filter(msg => msg.text || msg.role === 'user').map((msg, i) => (
           <div key={i} style={{ display:'flex', justifyContent: msg.role === 'user' ? 'flex-end' : 'flex-start' }}>
             <div style={{
               maxWidth:'82%', whiteSpace:'pre-wrap', lineHeight:1.55, fontSize:13.5,
@@ -54,6 +82,9 @@ export default function EcomWallahPage({ data }) {
             }}>{msg.text}</div>
           </div>
         ))}
+        {busy && status && (
+          <div style={{ fontSize:12.5, color:'var(--text3)', padding:'2px 6px' }}>{status}</div>
+        )}
         <div ref={endRef}/>
       </div>
 
@@ -77,7 +108,8 @@ export default function EcomWallahPage({ data }) {
           placeholder="Ask EcomWallah… e.g. 'which SKUs are declining?'"
           style={{ flex:1, padding:'12px 16px', fontSize:14, color:'var(--text)', background:'var(--surface)',
                    border:'1px solid var(--border)', borderRadius:12, outline:'none' }}/>
-        <button onClick={() => ask()} style={{ display:'flex', alignItems:'center', gap:7, padding:'0 18px',
+        <button onClick={() => ask()} disabled={busy} style={{ display:'flex', alignItems:'center', gap:7, padding:'0 18px',
+          opacity: busy ? .6 : 1,
           background:'var(--accent-grad)', color:'#fff', borderRadius:12, fontSize:14, fontWeight:700,
           boxShadow:'0 4px 14px rgba(79,70,229,.35)' }}>
           <Send size={16}/> Ask

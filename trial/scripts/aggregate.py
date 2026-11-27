@@ -13,8 +13,13 @@
 # ============================================================
 
 import json
+import calendar
+import time as _time
 import numpy as np
 import pandas as pd
+
+import targets as _targets   # planning categories + targets.csv (shared with the mailer)
+import dbm                   # channel whitelist — the 1P/B2B/3P split reads it
 
 FILTER_COLS = {
     "channels": "vco_channel_name", "warehouses": "warehouse", "states": "state",
@@ -62,11 +67,21 @@ OPTION_CAP = 2000          # keep the payload sane for high-cardinality columns
 HIER_LEVELS = ["parent_name", "sub_cat_name", "sub_sub_cat_name", "product_name"]
 PENDING_STATUSES = ("Received", "Packed", "Shipped")
 PENDENCY_TABLE_COLS = [
-    "order_date", "vco_external_order_number", "unique_id", "vco_customer_name",
+    "order_date", "vco_external_order_number", "unique_id",
     "vco_channel_name", "parent_name", "product_name", "order_status_group",
     "item_status_group", "final_order_status", "qty", "final_revenue",
     "city", "state", "warehouse", "delivery_partner",
 ]
+# Personal data never leaves the backend at row level (security review F-05):
+# the order-level views and the CSV export drop these columns, and search does
+# not match on them. B2B buyer names stay in the aggregated customer table —
+# they are businesses, and that card only renders for a B2B-scoped view.
+ROW_PII_COLS = ["vco_customer_name"]
+ROW_INTERNAL_COLS = ["_mrp", "_oid", "_lid", "_succ"]
+SEARCH_COLS = ["vco_external_order_number", "product_name", "vco_sku_code"]
+SEARCH_MAX_LEN = 100       # F-08: bound the search input
+ROWS_MAX_LIMIT = 2000      # F-27: bound the page size
+
 #  ── Net (realisable) revenue ─────────────────────────────────────────────────
 #  "Final Revenue" excludes money that will not be realised, so the number can be
 #  read without applying status filters by hand. A line is excluded when EITHER:
@@ -118,9 +133,25 @@ class Dataset:
     def __init__(self, rows):
         df = pd.DataFrame(rows)
         self.n = len(df)
+        # Narrow dtypes throughout. This machine has 15.7GB and runs the whole
+        # dataset in memory alongside a browser and an editor; when it starts
+        # paging, identical code measured 55% slower (Overview 6.5s -> 10.2s
+        # with the page file at 6.3GB). Every GB kept out of the working set is
+        # worth more than any single aggregation tweak.
+        #
+        # float32 holds ~7 significant digits. Revenue is in rupees and the
+        # largest single line is ~1e7, so the represented value is exact to
+        # better than a rupee; sums are accumulated by pandas in float64.
         for c in NUMERIC:
-            df[c] = pd.to_numeric(df.get(c), errors="coerce").fillna(0.0) if c in df.columns else 0.0
-        df["_mrp"] = df["vco_mrp"].where(df["vco_mrp"] > 0, df["mrp"])
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0).astype("float32")
+            else:
+                df[c] = np.float32(0.0)
+        # 0/1 flags — a byte each rather than eight.
+        for c in ("has_cancelled_date", "has_refunded_date"):
+            if c in df.columns:
+                df[c] = df[c].astype("int8")
+        df["_mrp"] = df["vco_mrp"].where(df["vco_mrp"] > 0, df["mrp"]).astype("float32")
         df["order_date"] = df["order_date"].astype("string")
         # Date columns used for range filters (may be blank / not-yet-happened).
         for _dc in ("final_delivery_date", "refunded_date"):
@@ -129,18 +160,48 @@ class Dataset:
         for c in CAT_COLS:
             if c in df.columns:
                 df[c] = df[c].fillna("Unknown").replace("", "Unknown").astype("category")
-        # Factorise ids to int codes for fast distinct counts.
-        df["_oid"] = pd.factorize(df[ORDER])[0]
-        df["_lid"] = pd.factorize(df[LINE])[0]
+        # Factorise ids to int codes for fast distinct counts. int32 is ample —
+        # it tops out at 2.1 billion and the dataset is ~1.6 million rows.
+        df["_oid"] = pd.factorize(df[ORDER])[0].astype("int32")
+        df["_lid"] = pd.factorize(df[LINE])[0].astype("int32")
+        # The raw id strings are what those codes were built FROM, and nothing
+        # aggregates on them any more — _oid/_lid do that work. They are the two
+        # highest-cardinality columns in the frame (one is unique per row), so
+        # as plain object/string they cost more than every categorical combined.
+        # Kept only where something still reads them: the CSV export and the
+        # raw-rows endpoint, which both go through export_csv/rows on the FULL
+        # frame, so they must stay — but as category, which at least shares the
+        # order id across its lines.
+        if ORDER in df.columns:
+            df[ORDER] = df[ORDER].astype("category")
         # Successful order = not cancelled / not RTO-or-lost.
         if "order_status_group" in df.columns:
-            df["_succ"] = ~df["order_status_group"].astype("string").isin(["Cancelled", "RTO/Lost"])
+            # RTO / Lost replaced the combined 'RTO/Lost' group (11 Sep 2026);
+            # the old name stays in the list so a cached bundle still scores the
+            # same. 'Return' is deliberately NOT here — a returned order was
+            # delivered successfully first, which is how it has always counted.
+            df["_succ"] = ~df["order_status_group"].astype("string").isin(
+                ["Cancelled", "RTO", "Lost", "RTO/Lost"])
         else:
             df["_succ"] = True
         self.df = df
         dates = df["order_date"].dropna()
         self.min_date = str(dates.min()) if len(dates) else ""
         self.max_date = str(dates.max()) if len(dates) else ""
+
+    @classmethod
+    def from_frame(cls, df):
+        """Rebuild a Dataset from an already-processed frame (`ds.df` as saved by
+        the API's warm-start snapshot). Skips __init__'s type narrowing and id
+        factorising — the saved frame already carries all of that."""
+        self = cls.__new__(cls)
+        self.df = df
+        self.n = len(df)
+        dates = df["order_date"].dropna()
+        self.min_date = str(dates.min()) if len(dates) else ""
+        self.max_date = str(dates.max()) if len(dates) else ""
+        self._options = None
+        return self
 
     # ── material type from the live sheet ──
     def attach_material_type(self, mapping):
@@ -222,7 +283,11 @@ class Dataset:
         mrp_sum = float((df["_mrp"] * df["qty"]).sum())
         so = df.groupby("order_status_group", observed=True)["_oid"].nunique() if len(df) else pd.Series(dtype=int)
         g = lambda k: int(so.get(k, 0))
-        delivered, rto, cancelled = g("Delivered"), g("RTO/Lost"), g("Cancelled")
+        # rtoRate keeps counting RTO + Lost together so the KPI is continuous
+        # across the 11 Sep 2026 split (Lost is ~3 orders); 'RTO/Lost' is the
+        # retired group name, still summed for any pre-split cached bundle.
+        delivered, cancelled = g("Delivered"), g("Cancelled")
+        rto = g("RTO") + g("Lost") + g("RTO/Lost")
         shipped, packed, received = g("Shipped"), g("Packed"), g("Received")
         returns = g("Return/Refund")
         discount = mrp_sum - rev
@@ -238,13 +303,36 @@ class Dataset:
         _r = lambda d, k: d.get(k, (0, 0.0))[1]
         cod_orders = int(df.loc[df["payment_sources"] == "COD", "_oid"].nunique()) if len(df) else 0
         canc_amt = float(df.loc[df["has_cancelled_date"] == 1, "final_revenue"].sum()) if "has_cancelled_date" in df.columns else 0.0
-        refund_amt = float(df.loc[df["has_refunded_date"] == 1, "final_revenue"].sum()) if "has_refunded_date" in df.columns else 0.0
+        # ── Refund amount ────────────────────────────────────────────────────
+        #  Driven by the ITEM STATUS GROUP, not by has_refunded_date.
+        #
+        #  It used to be `has_refunded_date == 1`, which asked "does this line
+        #  carry a refund timestamp?" — a different question from "was it
+        #  refunded?", and one the Line/Item Status filter could not answer.
+        #  De-selecting Refunded still left Rs 39.57 L on the KPI: 3P lines with
+        #  a refunded_at timestamp whose marketplace status was still shipped /
+        #  packed / delivered (that leg does not keep the two in sync). All of
+        #  it was 3P — 1P and B2B contributed Rs 0.00.
+        #
+        #  Using the group means each leg is judged on its OWN vocabulary,
+        #  which is what was asked for (10 Sep 2026):
+        #    1P  -> 'Refunded'                     (Rs 234.61 L)
+        #    3P  -> 'returned', 'returned_failed'  (Rs 4.79 L)
+        #    B2B -> has no return status at all    (Rs 0.00)
+        #  and the KPI now responds to the status filter, as you would expect.
+        # Compared on the column as stored (category): the .astype("string")
+        # these two lines used to do cost ~0.25s EACH on every request — most
+        # of the time `metrics` took on every page (25 Nov 2026). NaN matches
+        # nothing either way, so the result is identical.
+        refund_amt = (float(df.loc[df["item_status_group"].eq("Return/Refund").to_numpy(),
+                                   "final_revenue"].sum())
+                      if "item_status_group" in df.columns and len(df) else 0.0)
         # Order Amount = sum of line item amounts (vc_order_item_amount = final_revenue).
         order_amount = float(df["final_revenue"].sum()) if len(df) else 0.0
         # ── Net / "Final" revenue: drop cancelled + refunded/returned STATUSES.
         #    A bare refunded_date no longer deducts — see NET_REV_EXCLUDED_GROUPS.
         if len(df):
-            keep = ~df["item_status_group"].astype("string").isin(NET_REV_EXCLUDED_GROUPS)
+            keep = ~df["item_status_group"].isin(NET_REV_EXCLUDED_GROUPS)
             if "has_cancelled_date" in df.columns:
                 keep &= df["has_cancelled_date"] == 0
             ndf = df[keep.to_numpy()]
@@ -310,8 +398,21 @@ class Dataset:
         if gran == "month":
             key = s.str.slice(0, 7)
         elif gran == "week":
-            dt = pd.to_datetime(s, errors="coerce")
-            key = (dt - pd.to_timedelta(dt.dt.weekday, unit="D")).dt.strftime("%Y-%m-%d")
+            # Monday of each row's ISO week, via integer day arithmetic.
+            #
+            # This used to be pd.to_datetime(...).dt.strftime(...), which was
+            # the single most expensive line in the bundle: parsing and then
+            # re-formatting 1.6M date strings cost ~2.6s of the ~3.9s the
+            # `date` part took. datetime64[D] is already an integer day count,
+            # so the week start is one subtraction and the cast back to string
+            # is done by numpy.
+            #
+            # Epoch day 0 (1970-01-01) was a THURSDAY, so Monday-based weekday
+            # is (days + 3) % 7.
+            d = s.to_numpy(dtype="datetime64[D]")
+            days = d.view("int64")
+            key = pd.Series((d - ((days + 3) % 7).astype("timedelta64[D]")).astype(str),
+                            index=s.index)
         else:
             key = s
         g = df.assign(_k=key.to_numpy()).groupby("_k", sort=True, observed=True).agg(
@@ -499,7 +600,15 @@ class Dataset:
     #  3P feed carries no customer at all, so the table would be meaningless (and
     #  a per-customer groupby over ~800k retail rows is not worth paying for on
     #  every request).
-    B2B_CHANNELS = ("B2B_DC", "B2B_BOS")
+    #  Sourced from dbm so the query whitelist and this split cannot disagree —
+    #  a channel added to dbm.B2B_CHANNELS counts as B2B here automatically
+    #  instead of silently falling into the 3P bucket.
+    # ANALYSIS list, not the SQL one — it also covers the sheet-sourced 'B2B'.
+    B2B_CHANNELS = tuple(dbm.B2B_ANALYSIS_CHANNELS)
+    # The own-storefront channel. Target vs Achieved splits revenue three ways:
+    # this, B2B_CHANNELS, and everything else as 3P (the marketplaces).
+    STORE_CHANNEL = dbm.STORE_CHANNEL
+    SHOPIFY_CHANNEL = dbm.SHOPIFY_CHANNEL
 
     def customer_table(self, df, limit=500):
         if len(df) == 0 or "vco_customer_name" not in df.columns:
@@ -517,64 +626,222 @@ class Dataset:
         g["aov"] = np.where(g["orders"] > 0, g["revenue"] / g["orders"], 0.0)
         return _records(g.sort_values("revenue", ascending=False).head(limit))
 
-    # ── full bundle ──
-    def summarize(self, filters):
-        df = self._sub(filters)
-        by = {k: self.group(df, col, limit=(1000 if k == "coupon" else None))
-              for k, col in DIM_COLS.items()}
+    # ── target vs achieved (FY27 plan, by planning category × month) ──
+    def target_achievement(self, df):
+        """Monthly revenue per planning category, beside its target.
+
+        Achievement is computed on the FILTERED rows, like every other number on
+        the dashboard, so the page always answers "against the current filters".
+        Revenue is `final_revenue` — the same field by.materialType sums — so the
+        page reconciles with the rest of the dashboard.
+
+        Two honesty measures baked into the payload:
+          • `coverage` reports how many days of each month the filtered data
+            actually holds, so a half-covered month is not read as a miss.
+          • material types carrying no target (Non-Ecommerce, Pi Devices,
+            Goodies/Kit, Unknown) are returned SEPARATELY rather than folded in,
+            which would inflate achievement against a plan that never included
+            them.
+        """
+        tgt = _targets.load_targets()
+        months = list(_targets.FY_MONTHS)
+        CR = 1e7
+
+        achieved, untargeted, coverage = {}, {}, {}
+        data_max = data_min = ""
+
+        if len(df) and "material_type" in df.columns and "order_date" in df.columns:
+            mkey = df["order_date"].str.slice(0, 7)
+            # Channel split: PW_Store / B2B / Shopify / everything else as 3P.
+            # Verified to reconcile exactly with the purchase_level dimension on
+            # the current data (PW_Store == 1P, B2B_BOS == B2B, the marketplaces
+            # == 3P), so this page and the Overview segment funnels agree.
+            #
+            # Shopify is broken out as its own column (7 Oct 2026, by request).
+            # Its segment is '1P' (23 Nov 2026), so 1P on the Overview equals
+            # store + shopify here; store + b2b + shopify + tp still sums back
+            # to `achieved`.
+            ch = df["vco_channel_name"].astype("string")
+            bucket = np.where(ch.eq(self.STORE_CHANNEL), "store",
+                     np.where(ch.isin(list(self.B2B_CHANNELS)), "b2b",
+                     np.where(ch.eq(self.SHOPIFY_CHANNEL), "shopify", "tp")))
+            g = (df.assign(_m=mkey.to_numpy(), _ch=bucket)
+                   .groupby(["_m", "material_type", "_ch"], observed=True)["final_revenue"].sum())
+            for (m, mt, b), rev in g.items():
+                cat = _targets.category_for_type(str(mt))
+                if cat is None:
+                    untargeted[str(mt)] = untargeted.get(str(mt), 0.0) + float(rev)
+                elif str(m) in months:
+                    # Months outside FY27 carry no target, so they are not part
+                    # of this page's grid. The date filter normally starts at
+                    # 1 Apr 2026 (the FY start), so this drops nothing.
+                    key = (cat, str(m))
+                    slot = achieved.setdefault(key, {"total": 0.0, "store": 0.0,
+                                                     "b2b": 0.0, "shopify": 0.0,
+                                                     "tp": 0.0})
+                    slot["total"] += float(rev)
+                    slot[str(b)] += float(rev)
+
+            # Distinct order dates present per month → how complete the window is.
+            days = (df.assign(_m=mkey.to_numpy())
+                      .groupby("_m", observed=True)["order_date"].nunique())
+            for m, n in days.items():
+                if m not in months:
+                    continue
+                y, mo = int(str(m)[:4]), int(str(m)[5:7])
+                coverage[str(m)] = {"days": int(n),
+                                    "daysInMonth": calendar.monthrange(y, mo)[1]}
+            data_max = str(df["order_date"].max())
+            data_min = str(df["order_date"].min())
+
+        rows = []
+        empty = {"total": 0.0, "store": 0.0, "b2b": 0.0, "shopify": 0.0, "tp": 0.0}
+        for cat, types in _targets.TARGET_MAP:
+            cells = []
+            for m in months:
+                t = tgt.get((cat, m))
+                a = achieved.get((cat, m), empty)
+                cells.append({
+                    "month": m,
+                    "target": None if t is None else float(t),
+                    "achieved": round(a["total"] / CR, 4),
+                    # Channel split of the SAME achieved figure: store + b2b +
+                    # shopify + tp always sums back to `achieved`.
+                    "store": round(a["store"] / CR, 4),
+                    "b2b": round(a["b2b"] / CR, 4),
+                    "shopify": round(a["shopify"] / CR, 4),
+                    "tp": round(a["tp"] / CR, 4),
+                })
+            rows.append({"category": cat, "types": sorted(types), "cells": cells})
+
         return {
-            "meta": {"filteredRows": int(len(df)), "totalRows": self.n,
-                     "minDate": self.min_date, "maxDate": self.max_date,
-                     # Distinct SKUs across ALL matching rows. sku_table() only
-                     # returns the top slice the table renders, so counting that
-                     # list would just report the cap (500) as if it were the
-                     # real number.
-                     "skuTotal": int(df["product_variant_id"].nunique()) if len(df) else 0},
-            # Full value lists for the filter dropdowns — see filter_options().
-            "options": self.filter_options(),
-            "metrics": self.metrics(df),
-            "by": by,
-            "date": {g: self.by_date(df, g) for g in ("day", "week", "month")},
-            "hierarchy": self.hierarchy(df),
-            "sku": self.sku_table(df),
-            # Present only when the view is scoped to B2B; empty otherwise, and
-            # the page hides the card when it is empty.
-            "customers": (self.customer_table(df)
-                          if any(c in self.B2B_CHANNELS for c in (filters or {}).get("channels") or [])
-                          else []),
-            "pendency": self.pendency(df),
-            "movers": {
-                "category": self.movers(df, "parent_name"),
-                "channel": self.movers(df, "vco_channel_name"),
-                "state": self.movers(df, "state"),
-                "sku": self.movers(df, "product_variant_name"),
-            },
-            "couponStats": self.coupon_analysis(df),
+            "fy": _targets.FY_LABEL,
+            "unit": "cr",
+            "months": months,
+            "rows": rows,
+            "coverage": coverage,
+            "dataMinDate": data_min,
+            "dataMaxDate": data_max,
+            "untargeted": sorted(
+                ({"name": k, "achieved": round(v / CR, 4)} for k, v in untargeted.items()),
+                key=lambda r: -r["achieved"]),
         }
+
+    # ── full bundle ──
+    #
+    # Every filter change recomputes this, and it is the single slowest thing the
+    # backend does, so it is split into two halves:
+    #
+    #   CORE  — the headline numbers, the trend and the breakdowns. This is
+    #           everything Overview paints, and it is what the user is waiting
+    #           on when they hit Apply.
+    #   EXTRA — the per-row tables and the movers block. Each is read by one or
+    #           two pages (SKU, Coupons, Geographic, Observations, the chat),
+    #           and together they were roughly half the wait.
+    #
+    # `movers` sits in EXTRA deliberately even though it is not a table: at ~5s
+    # on a large filter it is the single most expensive part of the bundle, and
+    # Overview never reads it.
+    #
+    # The client asks for CORE first and pulls EXTRA in the background (see
+    # api.py `parts=`). `parts=None` still returns the whole bundle, so snapshot
+    # generation and the chat context are unaffected.
+    CORE_PARTS  = ("meta", "options", "metrics", "by", "date", "hierarchy", "customers")
+    EXTRA_PARTS = ("sku", "pendency", "couponStats", "movers")
+    # Read by ONE page (Target vs Achieved), so it is not in core or extra —
+    # it is computed only when that page asks for it, or when the whole bundle
+    # is requested (parts=None, i.e. the static snapshot).
+    ON_DEMAND_PARTS = ("targetAchievement",)
+    ALL_PARTS   = CORE_PARTS + EXTRA_PARTS + ON_DEMAND_PARTS
+
+    # Date granularities the `date` part can build. Week and month are pure
+    # roll-ups of day (an order carries one order_date, so summing daily
+    # order/line counts is exact, not an approximation) — the client derives
+    # them from `day`, so asking for day alone saves ~2.6s of the ~3.9s this
+    # part costs. groupByDate() in dataEngine.js does the rolling up.
+    GRANS = ("day", "week", "month")
+
+    def summarize(self, filters, parts=None, timings=None, dims=None, grans=None):
+        """Aggregate the filtered rows into the bundle the client renders.
+
+        `dims` narrows the `by` part to just those DIM_COLS keys. Grouping all
+        20 dimensions is the most expensive thing in the bundle (~10s and 1.2MB
+        of a ~17s core request) and no single page reads more than a handful,
+        so each page sends the list it actually draws. None = all of them,
+        which is what the snapshot generator and the chat context still want.
+        """
+        df = self._sub(filters)
+        want = set(parts) if parts else set(self.ALL_PARTS)
+        # Unknown names are dropped rather than erroring, matching _parts_from:
+        # an older client asking for a retired dimension still gets a bundle.
+        dim_cols = (DIM_COLS if not dims
+                    else {k: v for k, v in DIM_COLS.items() if k in set(dims)} or DIM_COLS)
+        out = {}
+
+        def part(name, fn):
+            """Compute one part, but only if it was asked for; time it."""
+            if name not in want:
+                return
+            t0 = _time.time()
+            out[name] = fn()
+            if timings is not None:
+                timings[name] = _time.time() - t0
+
+        part("meta", lambda: {
+            "filteredRows": int(len(df)), "totalRows": self.n,
+            "minDate": self.min_date, "maxDate": self.max_date,
+            # Distinct SKUs across ALL matching rows. sku_table() only
+            # returns the top slice the table renders, so counting that
+            # list would just report the cap (500) as if it were the
+            # real number.
+            "skuTotal": int(df["product_variant_id"].nunique()) if len(df) else 0})
+        # Full value lists for the filter dropdowns — see filter_options().
+        part("options", self.filter_options)
+        part("metrics", lambda: self.metrics(df))
+        part("by", lambda: {k: self.group(df, col, limit=(1000 if k == "coupon" else None))
+                            for k, col in dim_cols.items()})
+        want_grans = [g for g in self.GRANS if not grans or g in set(grans)] or list(self.GRANS)
+        part("date", lambda: {g: self.by_date(df, g) for g in want_grans})
+        part("hierarchy", lambda: self.hierarchy(df))
+        part("sku", lambda: self.sku_table(df))
+        # Present only when the view is scoped to B2B; empty otherwise, and
+        # the page hides the card when it is empty.
+        part("customers", lambda: (self.customer_table(df)
+                                   if any(c in self.B2B_CHANNELS for c in (filters or {}).get("channels") or [])
+                                   else []))
+        part("pendency", lambda: self.pendency(df))
+        part("movers", lambda: {
+            "category": self.movers(df, "parent_name"),
+            "channel": self.movers(df, "vco_channel_name"),
+            "state": self.movers(df, "state"),
+            "sku": self.movers(df, "product_variant_name"),
+        })
+        part("couponStats", lambda: self.coupon_analysis(df))
+        part("targetAchievement", lambda: self.target_achievement(df))
+        return out
+
+    # ── row search: literal substring, never a regex (security review F-08) ──
+    def _search(self, sub, search):
+        s = str(search or "").strip().lower()[:SEARCH_MAX_LEN]
+        if not s:
+            return sub
+        m = np.zeros(len(sub), dtype=bool)
+        for c in SEARCH_COLS:
+            if c in sub.columns:
+                m |= sub[c].astype("string").str.lower().str.contains(s, na=False, regex=False).to_numpy()
+        return sub[m]
 
     # ── full filtered export (CSV of ALL matching rows) ──
     def export_csv(self, filters, search=""):
-        sub = self._sub(filters)
-        if search:
-            s = search.lower()
-            m = np.zeros(len(sub), dtype=bool)
-            for c in ["vco_external_order_number", "vco_customer_name", "product_name", "vco_sku_code"]:
-                if c in sub.columns:
-                    m |= sub[c].astype("string").str.lower().str.contains(s, na=False).to_numpy()
-            sub = sub[m]
-        sub = sub.drop(columns=["_mrp", "_oid", "_lid", "_succ"], errors="ignore")
+        sub = self._search(self._sub(filters), search)
+        sub = sub.drop(columns=ROW_INTERNAL_COLS + ROW_PII_COLS, errors="ignore")
         return sub.to_csv(index=False)
 
     # ── paginated raw rows ──
     def rows_page(self, filters, offset=0, limit=200, search=""):
-        sub = self._sub(filters)
-        if search:
-            s = search.lower()
-            m = np.zeros(len(sub), dtype=bool)
-            for c in ["vco_external_order_number", "vco_customer_name", "product_name", "vco_sku_code"]:
-                if c in sub.columns:
-                    m |= sub[c].astype("string").str.lower().str.contains(s, na=False).to_numpy()
-            sub = sub[m]
+        offset = max(0, int(offset or 0))
+        limit = min(max(1, int(limit or 200)), ROWS_MAX_LIMIT)
+        sub = self._search(self._sub(filters), search)
         total = int(len(sub))
-        page = sub.iloc[offset:offset + limit].drop(columns=["_mrp", "_oid", "_lid", "_succ"], errors="ignore")
+        page = sub.iloc[offset:offset + limit].drop(columns=ROW_INTERNAL_COLS + ROW_PII_COLS, errors="ignore")
         return {"rows": _records(page), "total": total, "offset": offset, "limit": limit}

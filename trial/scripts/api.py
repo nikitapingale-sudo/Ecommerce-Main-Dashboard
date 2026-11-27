@@ -46,11 +46,13 @@ import os
 import sys
 import gzip
 import json
+import re
 import time
 import hmac
 import base64
 import hashlib
 import threading
+import datetime
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -59,6 +61,8 @@ from urllib.parse import urlparse, parse_qs
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dbm        # reuse trino_prod_conn / build_query / transform_row
 import aggregate  # in-memory aggregation engine
+import fastpath   # DuckDB-over-Parquet accelerator for the heavy parts
+import b2b_sheet  # TEMPORARY: B2B channels sourced from a Google Sheet
 
 # Log lines can contain Unicode (·, emoji); a cp1252-redirected stdout on Windows
 # would otherwise raise mid-request. Make stdout/stderr UTF-8 + lenient.
@@ -98,14 +102,16 @@ API_HOST         = os.getenv("API_HOST", "127.0.0.1")
 API_PORT         = int(os.getenv("API_PORT") or os.getenv("PORT") or "8000")
 API_DEFAULT_DAYS = int(os.getenv("API_DEFAULT_DAYS", "7"))
 API_MAX_LIMIT    = int(os.getenv("API_MAX_LIMIT", "1000000"))
-# 6h. Refreshes are now non-blocking (stale-while-revalidate), but each one is
-# still 8 Trino slices against a cluster that has been unreliable — so keep them
-# infrequent. Orders data is not real-time; a few hours of staleness is fine.
-API_CACHE_TTL    = int(os.getenv("API_CACHE_TTL", "21600"))
+# Dataset freshness: 3h (was 6h). Refreshes are non-blocking
+# (stale-while-revalidate) so this never makes a request wait — it only decides
+# how often the background reload fires. Each one is still 8 Trino slices
+# against a link that has been unreliable, which is why it is not lower.
+# tools/refresh-and-deploy.ps1 runs on the same 3h cadence.
+API_CACHE_TTL    = int(os.getenv("API_CACHE_TTL", "10800"))
 
 # ── LLM (Groq) config — powers the EcomWallah chatbot. Key stays server-side. ──
 GROQ_API_KEY     = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL       = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL       = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")  # llama-3.3-70b retired by Groq (Nov 2026)
 GROQ_API_URL     = os.getenv("GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions")
 try:
     GROQ_TEMPERATURE = float(os.getenv("GROQ_TEMPERATURE", "0.4"))
@@ -122,26 +128,47 @@ CHAT_RATE_WINDOW = int(os.getenv("CHAT_RATE_WINDOW", "60"))  # seconds
 
 # Auto-retry Groq on transient gateway errors (Cloudflare 5xx / network blips).
 GROQ_RETRIES     = int(os.getenv("GROQ_RETRIES", "2"))
-_TRANSIENT_CODES = {500, 502, 503, 504, 520, 522, 524, 429}
+_TRANSIENT_CODES = {500, 502, 503, 504, 520, 522, 524}   # 429 is handled per model in _groq_completion
 
 # Max tool-calling rounds before we force a final answer (protects against loops).
-CHAT_MAX_TOOL_ROUNDS = int(os.getenv("CHAT_MAX_TOOL_ROUNDS", "5"))
+CHAT_MAX_TOOL_ROUNDS = int(os.getenv("CHAT_MAX_TOOL_ROUNDS", "8"))
 
 # CORS allowlist. Comma-separated browser origins, or "*" for any (dev only).
-_DEFAULT_ORIGINS = "http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173"
+# Production origin only; local dev origins come from API_DEV=1 (below).
+_DEFAULT_ORIGINS = "https://pw-orders-live.vercel.app"
 API_ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("API_ALLOWED_ORIGINS", _DEFAULT_ORIGINS).split(",") if o.strip()
 ]
-ALLOW_ANY_ORIGIN = "*" in API_ALLOWED_ORIGINS
-# Always allow local dev origins on ANY port (Vite hops 5173→5174→5176… when ports
-# are busy). Production origins are never localhost, so this is safe to keep on.
+# "*" is never honoured (security review F-09): an open origin policy lets any
+# web page read the API from a visitor's browser. Exact origins only.
+API_ALLOWED_ORIGINS = [o for o in API_ALLOWED_ORIGINS if o != "*"]
+ALLOW_ANY_ORIGIN = False
+# Local dev origins on ANY port (Vite hops 5173→5174→5176… when ports are busy)
+# only when API_DEV=1. The dev server proxies /api same-origin anyway, so this
+# is off by default and never on in production.
+API_DEV = os.getenv("API_DEV", "").lower() in ("1", "true", "yes")
 _LOCAL_ORIGIN_RE = __import__("re").compile(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$")
 
 
 def _origin_allowed(origin):
     if not origin:
         return False
-    return origin in API_ALLOWED_ORIGINS or bool(_LOCAL_ORIGIN_RE.match(origin))
+    return origin in API_ALLOWED_ORIGINS or (API_DEV and bool(_LOCAL_ORIGIN_RE.match(origin)))
+
+
+# ── Who may call the API (security review F-01 / F-12) ───────────────────────
+# Browsers never reach this process directly: they go through the Vercel proxy
+# (api/tunnel.js), which checks the viewer's signed access-gate session and then
+# adds this shared key. A request that arrives through the tunnel WITHOUT the
+# key — someone who found the tunnel URL — is refused. Scripts on this machine
+# (snapshot builder, daily report, refresh) call 127.0.0.1 directly and are let
+# through: a direct loopback request carries no forwarding headers, whereas
+# anything relayed by the tunnel or a reverse proxy always does.
+API_PROXY_KEY = os.getenv("API_PROXY_KEY", "")
+_FORWARD_HEADERS = ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Cf-Connecting-Ip",
+                    "X-Forwarded-Host", "X-Forwarded-Proto", "Ngrok-Trace-Id")
+MAX_BODY_BYTES = int(os.getenv("API_MAX_BODY", str(256 * 1024)))   # F-19
+MAX_CONCURRENT = int(os.getenv("API_MAX_CONCURRENT", "64"))         # F-19
 
 # ── Tiny in-memory cache: { (days, limit): (expires_at, payload_bytes) } ──
 _cache = {}
@@ -161,12 +188,107 @@ _component_cache = {}
 # ── Per-filter summary-bundle cache: { filters_json: (expires_at, body_bytes) } ──
 _summary_cache = {}
 
-# ── Serializes heavy summary/component computes (single-flight): on a single-
-#    process backend, concurrent identical/overlapping requests would otherwise
-#    each recompute and stampede the CPU, ballooning a ~15s compute to 100s+ and
-#    tripping the upstream (tunnel) timeout → 502. One compute at a time; waiters
-#    re-check the cache and reuse the first result. ──
-_compute_lock = threading.Lock()
+# ── Single-flight for heavy summary/component computes.
+#
+#    This used to be ONE global lock, which did stop the stampede but also made
+#    every distinct filter queue behind every other: two people filtering at the
+#    same time took turns, and an identical request measured anywhere from 1.2s
+#    to 24.6s purely on contention.
+#
+#    Now it is per cache key — duplicate requests for the SAME bundle still wait
+#    for the first one and reuse its result (that is the stampede protection
+#    that matters) — bounded by a semaphore so distinct filters run in parallel
+#    without going back to thrashing the CPU and tripping the tunnel → 502.
+_COMPUTE_SLOTS = int(os.getenv("API_COMPUTE_SLOTS", "3"))
+_compute_slots = threading.Semaphore(_COMPUTE_SLOTS)
+_keylocks = {}
+_keylocks_lock = threading.Lock()
+
+
+def _attach_extras(bundle, filters):
+    """Add the pieces that are NOT part of ds.summarize(): load gaps, storefront
+    traffic and the funnel.
+
+    Shared by the request path and the cache warmer on purpose. The warmer used
+    to call ds.summarize() alone and cache THAT, so a warmed click returned a
+    bundle with no `dau` and no `funnel` — Overview rendered with an empty
+    traffic card and an empty funnel table, and it looked like a data problem
+    rather than a caching one. One code path, one bundle shape.
+    """
+    gaps = _dataset.get("gaps") or []
+    if gaps and isinstance(bundle.get("meta"), dict):
+        bundle["meta"]["missingWindows"] = [
+            {"from": g["from"], "to": g["to"]} for g in gaps]
+    # Storefront traffic rides along with any bundle carrying `date` (which is
+    # what Overview fetches). Cached separately, so this is a dict lookup, not a
+    # second Trino round trip.
+    if "date" in bundle:
+        try:
+            dau = _dau_block(filters)
+            if dau:
+                bundle["dau"] = dau
+        except Exception as err:
+            dbm.log(f"DAU block skipped: {type(err).__name__}: {err}")
+        try:
+            fn = _funnel_block(filters)
+            if fn:
+                bundle["funnel"] = fn
+        except Exception as err:
+            dbm.log(f"Funnel block skipped: {type(err).__name__}: {err}")
+    return bundle
+
+
+_warm_lock = threading.Lock()
+_warm_running = False
+
+
+def _schedule_warm(reason=""):
+    """Re-warm the filter cache after something emptied it.
+
+    Four things clear _summary_cache on a 6h timer — the DAU refresh, the funnel,
+    the funnel period and the material-type re-apply — and each left the cache
+    cold until the NEXT dataset load, up to 3h later. Every click in that window
+    paid a full recompute, which is what "filters take 5-6 seconds" actually
+    was. Re-warming immediately closes the window to about a minute.
+
+    Single-flight: several of those can land together and one warm is enough.
+    """
+    global _warm_running
+    with _warm_lock:
+        if _warm_running:
+            return
+        _warm_running = True
+
+    def _run():
+        global _warm_running
+        try:
+            ds = _dataset.get("ds")
+            if ds is not None:
+                if reason:
+                    dbm.log(f"Warm: re-warming after {reason}")
+                _warm_filters(ds)
+        except Exception as err:
+            dbm.log(f"Warm: failed ({type(err).__name__}: {err})")
+        finally:
+            with _warm_lock:
+                _warm_running = False
+
+    threading.Thread(target=_run, name="warm-filters", daemon=True).start()
+
+
+def _key_lock(key):
+    """The lock guarding one cache key, created on first use.
+
+    Kept in a dict rather than discarded after use: the set of distinct bundles
+    in flight is small (a handful of pages × the current filter), so this does
+    not grow unboundedly in practice, and dropping entries would race with a
+    waiter that already holds a reference.
+    """
+    with _keylocks_lock:
+        lk = _keylocks.get(key)
+        if lk is None:
+            lk = _keylocks[key] = threading.Lock()
+        return lk
 
 # ── Per-IP sliding-window hit log for /chat rate limiting: { ip: [timestamps] } ──
 _chat_hits = {}
@@ -187,7 +309,7 @@ _audit_lock = threading.Lock()
 RESET_TTL = 900  # reset code valid for 15 minutes
 
 # ── Credential-handling policy (all overridable via env) ──────────────────────
-MIN_PW_LEN        = int(os.getenv("MIN_PW_LEN", "8"))          # minimum password length
+MIN_PW_LEN        = int(os.getenv("MIN_PW_LEN", "12"))          # minimum password length
 PBKDF2_ITERATIONS = int(os.getenv("PBKDF2_ITERATIONS", "200000"))
 SESSION_TTL       = int(os.getenv("SESSION_TTL", str(12 * 3600)))  # login token lifetime (s)
 RESET_MAX_TRIES   = int(os.getenv("RESET_MAX_TRIES", "5"))     # reset-code guesses before invalidation
@@ -351,27 +473,119 @@ def _load_dataset():
     # rows and the oldest months were never fetched, so every aggregate was
     # computed on a partial dataset. The dashboard aggregates server-side and
     # only ever returns small bundles, so the dataset itself must be complete.
-    rows, elapsed, _ = run_orders_query(days=0, limit=0)
+    rows, elapsed, _, gaps = run_orders_query(days=0, limit=0)
+    # TEMPORARY (18 Sep 2026, by request): swap the database's B2B channels for
+    # the invoice sheet. A no-op when B2B_FROM_SHEET=0, and it fails soft — if
+    # the sheet cannot be fetched the database's own B2B rows are kept rather
+    # than the dashboard losing B2B entirely.
+    rows, _b2b_note = b2b_sheet.apply_to(rows)
     ds = aggregate.Dataset(rows)
     # Sheet-driven material type, refreshed on every dataset (re)load.
     matched = ds.attach_material_type(_effective_material_map())
     dbm.log(f"Material type attached to {matched:,} of {ds.n:,} rows")
+    # Mirror the frame to Parquet for the DuckDB fast path. Failure here must
+    # never fail the load: the pandas path still answers everything.
+    try:
+        _pq_path, _pq_size = fastpath.write_parquet(ds.df)
+        dbm.log(f"Fast path: wrote {_pq_size/1e6:.1f} MB of Parquet "
+                f"(the frame itself is ~{ds.df.memory_usage(deep=True).sum()/1e9:.1f} GB)")
+    except Exception as err:
+        dbm.log(f"Fast path: Parquet write skipped ({type(err).__name__}: {err})")
     with _dataset_lock:
         _dataset["ds"] = ds
         _dataset["exp"] = _now() + API_CACHE_TTL
+        # Months this load could not read. Surfaced in every /summary response
+        # so a partial dataset can never be mistaken for a complete one.
+        _dataset["gaps"] = gaps
+    # Only a COMPLETE load is worth restarting from.
+    if not gaps:
+        threading.Thread(target=_save_warm_snapshot, args=(ds,), name="warm-snapshot",
+                         daemon=True).start()
     with _cache_lock:
         _summary_cache.clear()      # invalidate stale per-filter bundles
         _component_cache.clear()
+    # Refill the cache with the combinations people actually click, so the first
+    # click after a refresh is a lookup rather than a 4-10s recompute. Its own
+    # thread: the load must not wait on it.
+    _schedule_warm("the dataset reload")
     return ds, elapsed
 
 
+# ── Warm-start snapshot ────────────────────────────────────────────────────────
+# A cold start used to mean ~15 minutes of Trino slices with NOTHING to serve:
+# every filter fell back to the "last published data" banner after each backend
+# restart (twice on 25 Nov 2026 alone). The processed frame is now saved after
+# every complete load and read back on restart in seconds; the fresh Trino load
+# then runs in the background exactly as a normal stale refresh does.
+#
+# Saved OUTSIDE the repo (it holds customer-level rows — see report F-04), as
+# Parquet so categories / narrow dtypes survive and the file stays ~100s of MB.
+WARM_SNAPSHOT = os.getenv("WARM_SNAPSHOT") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "pw-orders", "dataset-warm.parquet")
+WARM_SNAPSHOT_MAX_AGE_H = float(os.getenv("WARM_SNAPSHOT_MAX_AGE_H", "48"))
+
+
+def _save_warm_snapshot(ds):
+    try:
+        t0 = _now()
+        os.makedirs(os.path.dirname(WARM_SNAPSHOT), exist_ok=True)
+        tmp = WARM_SNAPSHOT + ".tmp"
+        ds.df.to_parquet(tmp, compression="zstd", index=False)
+        os.replace(tmp, WARM_SNAPSHOT)          # never leave a half-written file
+        dbm.log(f"Warm-start snapshot saved: {os.path.getsize(WARM_SNAPSHOT)/1e6:.0f} MB "
+                f"in {_now()-t0:.1f}s")
+    except Exception as err:
+        dbm.log(f"Warm-start snapshot NOT saved ({type(err).__name__}: {err})")
+
+
+def _load_warm_snapshot():
+    """The last complete dataset, or None if there is no usable snapshot."""
+    try:
+        if not os.path.isfile(WARM_SNAPSHOT):
+            return None
+        age_h = (time.time() - os.path.getmtime(WARM_SNAPSHOT)) / 3600.0
+        if age_h > WARM_SNAPSHOT_MAX_AGE_H:
+            dbm.log(f"Warm-start snapshot is {age_h:.0f}h old - ignoring it")
+            return None
+        import pandas as pd
+        t0 = _now()
+        ds = aggregate.Dataset.from_frame(pd.read_parquet(WARM_SNAPSHOT))
+        dbm.log(f"Warm start: {ds.n:,} rows through {ds.max_date} from a {age_h:.1f}h-old "
+                f"snapshot in {_now()-t0:.1f}s; fresh Trino load continues in the background")
+        return ds
+    except Exception as err:
+        dbm.log(f"Warm-start snapshot unusable ({type(err).__name__}: {err})")
+        return None
+
+
+# A normal reload is 4-8 minutes. Past this, assume the worker is wedged rather
+# than slow and let a new one start.
+MAX_REFRESH_MINUTES = int(os.getenv("MAX_REFRESH_MINUTES", "30"))
+_refresh_started_at = 0.0
+
+
 def _start_background_refresh():
-    """Kick off a refresh in a worker thread, at most one at a time."""
-    global _refresh_running
+    """Kick off a refresh in a worker thread, at most one at a time.
+
+    The "one at a time" flag is cleared in a finally, which only runs if the
+    thread EXITS. On 19 Sep a reload hung inside a Trino slice (it logged
+    slice 7/9 and nothing after), so the flag stayed set and every later
+    refresh returned immediately — the dataset could not update again for 5.5
+    hours, and a refresh published the previous day's numbers while reporting
+    success. A stuck worker must not be able to wedge the pipeline, so the flag
+    now expires.
+    """
+    global _refresh_running, _refresh_started_at
     with _refresh_lock:
         if _refresh_running:
-            return
+            stuck_for = (_now() - _refresh_started_at) / 60.0
+            if stuck_for < MAX_REFRESH_MINUTES:
+                return
+            dbm.log(f"Dataset refresh has been running {stuck_for:.0f} min "
+                    f"(limit {MAX_REFRESH_MINUTES}) — assuming it is wedged and "
+                    f"starting a fresh one. The old worker is abandoned.")
         _refresh_running = True
+        _refresh_started_at = _now()
 
     def _run():
         global _refresh_running
@@ -414,58 +628,523 @@ def get_dataset():
     with _dataset_load_lock:
         if _dataset["ds"] is not None:
             return _dataset["ds"]
+        # Serve the last complete load at once, and refresh behind it.
+        warm = _load_warm_snapshot()
+        if warm is not None:
+            with _dataset_lock:
+                _dataset["ds"] = warm
+                _dataset["exp"] = _now()         # stale: a real load must follow
+                _dataset["gaps"] = []
+            with _cache_lock:
+                _summary_cache.clear()
+                _component_cache.clear()
+            _start_background_refresh()
+            return warm
         dbm.log("Loading curated dataset into memory (cold start)...")
-        ds, elapsed = _load_dataset()
-        dbm.log(f"Dataset ready: {ds.n} rows in {elapsed:.1f}s (fresh for {API_CACHE_TTL}s)")
-        return ds
+        try:
+            ds, elapsed = _load_dataset()
+            dbm.log(f"Dataset ready: {ds.n} rows in {elapsed:.1f}s (fresh for {API_CACHE_TTL}s)")
+        except Exception as err:
+            # VPN / Trino unreachable on cold start — fall back to the last
+            # written Parquet snapshot so the backend stays up for local use.
+            dbm.log(f"Cold-start Trino load FAILED ({type(err).__name__}: {err}); "
+                    "trying Parquet fallback...")
+            try:
+                import pandas as pd
+                pq_file = os.path.join(fastpath.PARQUET_DIR, "orders.parquet")
+                if not os.path.isfile(pq_file):
+                    raise FileNotFoundError(f"No parquet at {pq_file}")
+                df = pd.read_parquet(pq_file)
+                # JSON round-trip: converts NaN to None so Dataset handles it cleanly
+                records = json.loads(df.to_json(orient="records"))
+                ds = aggregate.Dataset(records)
+                with _dataset_lock:
+                    _dataset["ds"] = ds
+                    # Mark stale immediately so a background refresh fires on
+                    # the next request once VPN comes back.
+                    _dataset["exp"] = _now()
+                dbm.log(f"Parquet fallback: {ds.n} rows loaded (stale; will refresh when Trino is reachable)")
+            except Exception as pq_err:
+                dbm.log(f"Parquet fallback also FAILED ({type(pq_err).__name__}: {pq_err})")
+                raise err  # re-raise original Trino error
+        return _dataset["ds"]
 
 
 # ── Material-type sheet: { variant_id: revised product type } ────────────────
 _material = {"map": None, "exp": 0}
 _material_lock = threading.Lock()
 # The sheet is refreshed daily, so an hourly re-read is plenty.
-MATERIAL_TTL = int(os.getenv("MATERIAL_TTL", "3600"))
+# Re-read the catalogue every 6 hours. It changes when the merchandising team
+# adds or reclassifies SKUs, which is far slower than this.
+MATERIAL_TTL = int(os.getenv("MATERIAL_TTL", str(6 * 3600)))
 
 
 def get_material_map():
-    """SKU/component variant id -> revised product type, from the live sheet.
+    """Component-level SKU id -> product_material_type, straight from Trino.
 
-    Fail-soft on purpose: if the sheet is unreachable (VPN, Google blocked by
-    the corporate filter, tab renamed) the previously loaded map keeps serving
-    and the retry is deferred. Losing the sheet must degrade the material-type
-    labelling, not take the dashboard down.
+    Was a link-shared Google Sheet until 2026-09-04, when its tab stopped
+    returning rows and every order silently became "Unknown" — see
+    dbm.build_material_query.
+
+    Fail-soft on purpose: if Trino is unreachable (VPN down) the previously
+    loaded map keeps serving and the retry is deferred. Losing the catalogue
+    must degrade the material-type labelling, not take the dashboard down.
     """
     with _material_lock:
         if _material["map"] is not None and _material["exp"] > _now():
             return _material["map"]
         try:
-            import urllib.request, csv, io
             t0 = _now()
-            req = urllib.request.Request(dbm.MATERIAL_SHEET_URL,
-                                         headers={"User-Agent": "pw-orders-dashboard"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                text = resp.read().decode("utf-8", "replace")
-            rows = list(csv.DictReader(io.StringIO(text)))
+            conn = dbm.trino_prod_conn()
+            try:
+                cur = conn.cursor()
+                cur.execute(dbm.build_material_query())
+                records = cur.fetchall()
+                columns = [c[0] for c in cur.description]
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             m = {}
-            for r in rows:
-                k = (r.get(dbm.MATERIAL_ID_COL) or "").strip()
-                v = (r.get(dbm.MATERIAL_TYPE_COL) or "").strip()
-                if k and v:
-                    m[k] = v
+            for rec in records:
+                r = dict(zip(columns, rec))
+                k = str(r.get(dbm.MATERIAL_ID_COL) or "").strip()
+                v = str(r.get(dbm.MATERIAL_TYPE_COL) or "").strip()
+                if k and v and v.lower() != "none":
+                    # Fold "Module" onto "Modules" here so every page, filter and
+                    # report sees a single value — see MATERIAL_TYPE_ALIASES.
+                    m[k] = dbm.canonical_material_type(v)
             if not m:
-                raise ValueError(f"sheet parsed but empty — is the '{dbm.MATERIAL_SHEET_TAB}' "
-                                 f"tab or the '{dbm.MATERIAL_ID_COL}' column renamed?")
+                raise ValueError("catalogue query returned no usable rows — has "
+                                 f"{dbm.PV_TABLE} or its column names changed?")
             _material["map"] = m
             _material["exp"] = _now() + MATERIAL_TTL
-            dbm.log(f"Material sheet: {len(m)} variants in {_now()-t0:.1f}s")
+            dbm.log(f"Material types: {len(m)} SIMPLE variants from Trino in "
+                    f"{_now()-t0:.1f}s (fresh for {MATERIAL_TTL}s)")
         except Exception as err:
             kept = len(_material["map"]) if _material["map"] else 0
             _material["exp"] = _now() + 300          # cool off before retrying
-            dbm.log(f"Material sheet FAILED ({type(err).__name__}: {err}); "
+            dbm.log(f"Material types FAILED ({type(err).__name__}: {err}); "
                     f"keeping {kept} previously loaded entries")
             if _material["map"] is None:
                 _material["map"] = {}
         return _material["map"]
+
+
+# ── Daily Active Users (storefront traffic) ──────────────────────────────────
+# `series` is the TOTAL per day (PW Store + Shopify); `parts` keeps the two
+# apart so the card can show where the number came from. Two separate GA
+# streams, summed — never de-duplicated, because a visitor to both storefronts
+# on one day is genuinely one user in each stream and we cannot tell they are
+# the same person across them.
+_dau = {"series": None, "parts": None, "exp": 0}
+_dau_lock = threading.Lock()
+
+
+def get_dau_series(block=False):
+    """{'YYYY-MM-DD': users} for the PW Store storefront.
+
+    Its own query (~30s over ~5 months), so it is cached on the same 6h TTL as
+    the catalogue rather than run per request. Fail-soft: on error the previous
+    series keeps serving and the retry is deferred — losing traffic numbers must
+    not take the orders dashboard down.
+
+    NON-BLOCKING by default, like get_funnel_rows. This used to run the query
+    inline in the /summary path, so a Trino query that hung held the whole
+    response: on 10 Sep a snapshot build sat for 4 HOURS (14,774s, of which the
+    aggregations were 16s) waiting on a DAU query that was stuck on a dropped
+    VPN, and the bundle it finally wrote was missing `dau` and `funnel`
+    entirely. A stale traffic number is fine; a wedged dashboard is not.
+    """
+    with _dau_lock:
+        if _dau["series"] is not None and _dau["exp"] > _now():
+            return _dau["series"]
+        if not block:
+            if not _dau.get("loading"):
+                _dau["loading"] = True
+                threading.Thread(target=lambda: get_dau_series(block=True),
+                                 name="dau-refresh", daemon=True).start()
+            # Whatever we have (possibly None on a cold start — the caller
+            # treats that as "no traffic block in this bundle" and the page
+            # hides the card rather than showing a wrong zero).
+            return _dau["series"]
+    # The Trino query runs OUTSIDE _dau_lock. It used to run inside it, so the
+    # "non-blocking" check above queued on the lock behind the whole query:
+    # on 25 Nov 2026 every Overview / Observations request after a restart sat
+    # for 360s (their own work was ~4s) waiting on a 371s DAU load, and the
+    # same happened at every 6-hourly refresh. get_funnel_rows already did this.
+    try:
+        t0 = _now()
+        conn = dbm.trino_prod_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(dbm.build_dau_query())
+            records = cur.fetchall()
+            # Shopify is a second, independent GA stream. Fail-soft on its
+            # own: if it errors the PW Store number still publishes rather
+            # than the whole traffic card disappearing.
+            shop = {}
+            try:
+                cur.execute(dbm.build_shopify_dau_query())
+                for rec in cur.fetchall():
+                    if rec[0] is not None:
+                        shop[str(rec[0])[:10]] = int(rec[1] or 0)
+            except Exception as err:
+                dbm.log("DAU: Shopify stream FAILED (%s) — reporting PW "
+                        "Store only" % type(err).__name__)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        pw = {}
+        for rec in records:
+            d, users = rec[0], rec[1]
+            if d is None:
+                continue
+            pw[str(d)[:10]] = int(users or 0)
+        if not pw:
+            raise ValueError(f"DAU query returned no rows — has {dbm.DAU_TABLE} changed?")
+        series = {d: pw.get(d, 0) + shop.get(d, 0) for d in set(pw) | set(shop)}
+        with _dau_lock:
+            _dau["parts"] = {"pwStore": pw, "shopify": shop}
+            _dau["series"] = series
+            _dau["exp"] = _now() + MATERIAL_TTL
+            _dau["loading"] = False
+        # Bundles built before this landed carry no `dau` key and are
+        # cached for 6h, so drop them or the KPI stays blank until the TTL.
+        with _cache_lock:
+            _summary_cache.clear()
+        _schedule_warm("the DAU refresh")
+        dbm.log(f"DAU: {len(series)} days from Trino in {_now()-t0:.1f}s "
+                f"(PW Store {len(pw)} days + Shopify {len(shop)} days; "
+                f"fresh for {MATERIAL_TTL}s)")
+    except Exception as err:
+        with _dau_lock:
+            kept = len(_dau["series"]) if _dau["series"] else 0
+            _dau["exp"] = _now() + 300
+            _dau["loading"] = False
+            if _dau["series"] is None:
+                _dau["series"] = {}
+        dbm.log(f"DAU FAILED ({type(err).__name__}: {err}); keeping {kept} days")
+    return _dau["series"]
+
+
+def _dau_block(filters):
+    """Traffic for the requested DATE window, split by storefront.
+
+    Reports EXACT TOTALS, not averages (9 Oct 2026, by request): the headline is
+    the sum of daily active users across the window, and `split` carries the
+    same figure broken into PW Store and Shopify.
+
+    Two caveats the UI must keep visible:
+
+      • Summing daily actives across days is NOT a distinct-person count — the
+        same visitor on two days counts twice. It is a visit-days total.
+      • PW Store and Shopify are separate GA streams with different identity
+        columns, so their sum double-counts anyone who used both in a day.
+
+    It DOES respond to the channel filter, which it previously ignored: picking
+    Shopify alone now scopes traffic to Shopify rather than silently showing
+    both storefronts next to Shopify-only orders. Every other filter (category,
+    status, state…) still has no meaning for page views and is ignored.
+    """
+    series = get_dau_series()
+    if not series:
+        return None
+    parts = _dau.get("parts") or {}
+    pw = parts.get("pwStore") or {}
+    shop = parts.get("shopify") or {}
+
+    chans = [str(c) for c in ((filters or {}).get("channels") or [])]
+    if chans == [dbm.STORE_CHANNEL]:
+        active, scope = pw, "PW Store"
+    elif chans == [dbm.SHOPIFY_CHANNEL]:
+        active, scope = shop, "Shopify"
+    else:
+        active, scope = series, "PW Store + Shopify"
+    if not active:
+        return None
+
+    d_from = (filters or {}).get("dateFrom") or ""
+    d_to = (filters or {}).get("dateTo") or ""
+    days = sorted(k for k in active
+                  if (not d_from or k >= d_from) and (not d_to or k <= d_to))
+    if not days:
+        return None
+    vals = [active[k] for k in days]
+    peak = max(days, key=lambda k: active[k])
+    pw_total = sum(pw.get(k, 0) for k in days)
+    shop_total = sum(shop.get(k, 0) for k in days)
+    return {
+        "series": [{"date": k, "users": active[k]} for k in days],
+        "days": len(days),
+        "scope": scope,
+        # The headline: exact total active users across the window.
+        "total": sum(vals),
+        "avg": round(sum(vals) / len(vals), 1),   # kept for the tooltip only
+        "latest": active[days[-1]],
+        "latestDate": days[-1],
+        "peak": active[peak],
+        "peakDate": peak,
+        "visits": sum(vals),
+        "split": {
+            "pwStore": {"total": pw_total, "latest": pw.get(days[-1], 0)},
+            "shopify": {"total": shop_total, "latest": shop.get(days[-1], 0)},
+            "latestDate": days[-1],
+            "days": len(days),
+        },
+    }
+
+
+# ── Behavioural funnel (page view → PDP → intent → order → payment) ──────────
+_funnel = {"rows": None, "exp": 0, "loading": False}
+_funnel_lock = threading.Lock()
+
+FUNNEL_FIELDS = ("page_view_users", "plp_users", "pdp_users", "atc_users",
+                 "buy_now_users", "place_order_users", "proceed_pay_users",
+                 "failed_txn_users", "success_txn_users")
+
+
+def get_funnel_rows(block=False):
+    """Daily funnel rows, cached on the 6h TTL.
+
+    A cold load is ~137s (nine event tables unioned), which is longer than the
+    tunnel in front of this will wait — so a REQUEST never triggers it. When the
+    cache is cold this returns None and kicks the load off in the background;
+    the page shows its loading state and picks the data up on the next poll.
+    Only prewarm and the refresher pass block=True.
+    """
+    with _funnel_lock:
+        fresh = _funnel["rows"] is not None and _funnel["exp"] > _now()
+        if fresh:
+            return _funnel["rows"]
+        if not block:
+            stale = _funnel["rows"]              # serve stale rather than nothing
+            if not _funnel["loading"]:
+                _funnel["loading"] = True
+                threading.Thread(target=lambda: get_funnel_rows(block=True),
+                                 name="funnel-load", daemon=True).start()
+            return stale
+    try:
+        t0 = _now()
+        conn = dbm.trino_prod_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(dbm.build_funnel_query())
+            records = cur.fetchall()
+            columns = [c[0] for c in cur.description]
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        rows = []
+        for rec in records:
+            r = dict(zip(columns, rec))
+            out = {"date": str(r.get("dt"))[:10]}
+            for f in FUNNEL_FIELDS:
+                out[f] = int(r.get(f) or 0)
+            rows.append(out)
+        if not rows:
+            raise ValueError("funnel query returned no rows")
+        with _funnel_lock:
+            _funnel["rows"] = rows
+            _funnel["exp"] = _now() + MATERIAL_TTL
+            _funnel["loading"] = False
+        # Same reason as in get_funnel_period: bundles built before the funnel
+        # arrived have no `funnel` key at all and would keep that for 6h.
+        with _cache_lock:
+            _summary_cache.clear()
+        _schedule_warm("the funnel refresh")
+        dbm.log(f"Funnel: {len(rows)} days from Trino in {_now()-t0:.1f}s "
+                f"(fresh for {MATERIAL_TTL}s)")
+        return rows
+    except Exception as err:
+        with _funnel_lock:
+            _funnel["exp"] = _now() + 300
+            _funnel["loading"] = False
+            kept = len(_funnel["rows"]) if _funnel["rows"] else 0
+        dbm.log(f"Funnel FAILED ({type(err).__name__}: {err}); keeping {kept} days")
+        return _funnel["rows"]
+
+
+# Period totals, cached per window: { "from|to": (expires, {field: users}) }
+_funnel_periods = {}
+_periods_lock = threading.Lock()
+
+
+def get_funnel_period(d_from, d_to, block=False):
+    """Distinct users per stage across the WHOLE window, deduplicated.
+
+    Its own query because period-distinct cannot be derived from daily counts.
+    Non-blocking like the daily rows: a cold window returns None and loads
+    behind the request, so a page never waits ~25s (and never trips the tunnel).
+    """
+    key = f"{d_from}|{d_to}"
+    with _periods_lock:
+        hit = _funnel_periods.get(key)
+        if hit and hit[0] > _now():
+            return hit[1]
+        if not block:
+            if not _funnel_periods.get(key + "#loading"):
+                _funnel_periods[key + "#loading"] = True
+                threading.Thread(target=lambda: get_funnel_period(d_from, d_to, block=True),
+                                 name="funnel-period", daemon=True).start()
+            return hit[1] if hit else None
+    try:
+        t0 = _now()
+        conn = dbm.trino_prod_conn()
+        try:
+            cur = conn.cursor()
+            cur.execute(dbm.build_funnel_period_query(d_from, d_to))
+            rec = cur.fetchall()[0]
+            columns = [c[0] for c in cur.description]
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        tot = {c: int(v or 0) for c, v in zip(columns, rec)}
+        with _periods_lock:
+            _funnel_periods[key] = (_now() + MATERIAL_TTL, tot)
+            _funnel_periods.pop(key + "#loading", None)
+        # Any bundle computed while this was still loading carries the
+        # summed-daily fallback and `periodPending`. Those are cached for 6h, so
+        # without dropping them the page would keep showing the wrong basis long
+        # after the right numbers arrived.
+        # Drop ONLY the bundles built for THIS window, not the whole cache.
+        #
+        # A period query runs per date window, and there are several in normal
+        # use (the default range, this month, each previous month). Clearing
+        # everything meant each one wiped the others' work: the warmer cached 19
+        # bundles, the next window's period landed, and they were gone. Clicks
+        # measured 1.77s median instead of the ~0.01s the cache should give.
+        #
+        # The key is the request JSON, so the window is literally in it.
+        stamp = '"dateFrom": "%s"' % d_from
+        stamp_to = '"dateTo": "%s"' % d_to
+        with _cache_lock:
+            doomed = [k for k in _summary_cache
+                      if stamp in k and stamp_to in k]
+            for k in doomed:
+                _summary_cache.pop(k, None)
+        _schedule_warm("the funnel period query")
+        dbm.log(f"Funnel period {d_from}..{d_to}: {tot.get('page_view_users', 0):,} homepage "
+                f"users in {_now()-t0:.1f}s (summary cache dropped so it is picked up)")
+        return tot
+    except Exception as err:
+        with _periods_lock:
+            _funnel_periods.pop(key + "#loading", None)
+        dbm.log(f"Funnel period FAILED ({type(err).__name__}: {err})")
+        return None
+
+
+def _funnel_block(filters):
+    """Funnel for the requested DATE window.
+
+    Totals and rates come from the PERIOD-DISTINCT query — a visitor is counted
+    once no matter how often they return, which is what a funnel is asking. The
+    daily rows are kept only for the trend chart, where per-day distinct counts
+    are the right unit.
+
+    Summing the daily rows was the old behaviour and it was wrong: it counted a
+    returning visitor once per day, inflating the top of the funnel ~3x and
+    reporting conversion at about a third of its true value (1.41% against the
+    4% the business measures). When the period totals are not loaded yet the
+    block reports `periodPending` so the page can say so rather than quietly
+    showing the inflated basis.
+    """
+    rows = get_funnel_rows()
+    if not rows:
+        return None
+    d_from = (filters or {}).get("dateFrom") or ""
+    d_to = (filters or {}).get("dateTo") or ""
+    days = [r for r in rows
+            if (not d_from or r["date"] >= d_from) and (not d_to or r["date"] <= d_to)]
+    if not days:
+        return None
+
+    period = get_funnel_period(days[0]["date"], days[-1]["date"])
+    if period:
+        tot = {f: period.get(f, 0) for f in FUNNEL_FIELDS}
+        pending = False
+    else:
+        # Not loaded yet — serve the summed-daily shape so the page still draws,
+        # flagged so the UI can say which basis is on screen.
+        tot = {f: sum(r[f] for r in days) for f in FUNNEL_FIELDS}
+        pending = True
+    intent = tot["atc_users"] + tot["buy_now_users"]
+
+    def pct(a, b):
+        return round(100.0 * a / b, 2) if b else None
+
+    return {
+        "days": len(days),
+        "from": days[0]["date"], "to": days[-1]["date"],
+        "series": days,
+        "totals": tot,
+        "intent": intent,
+        # False once the deduplicated period query has landed for this window.
+        "periodPending": pending,
+        "rates": {
+            "pvToPdp":       pct(tot["pdp_users"], tot["page_view_users"]),
+            "pdpToIntent":   pct(intent, tot["pdp_users"]),
+            "intentToOrder": pct(tot["place_order_users"], intent),
+            "orderToPay":    pct(tot["proceed_pay_users"], tot["place_order_users"]),
+            "payToSuccess":  pct(tot["success_txn_users"], tot["proceed_pay_users"]),
+            "overallCvr":    pct(tot["success_txn_users"], tot["page_view_users"]),
+            "txnFailRate":   pct(tot["failed_txn_users"],
+                                 tot["failed_txn_users"] + tot["success_txn_users"]),
+        },
+    }
+
+
+def _start_material_refresher():
+    """Re-read the catalogue every MATERIAL_TTL and re-label the live dataset.
+
+    The map is otherwise only read when the ORDERS dataset reloads, and that is
+    triggered by traffic — so a quiet weekend would keep serving stale material
+    types, and a fix made in the catalogue would not show up until somebody
+    happened to use the dashboard. Re-labelling is one column map over the
+    in-memory frame (no Trino orders pull), so it is cheap enough to run on a
+    timer. The per-filter caches are dropped afterwards because the bundles
+    they hold were computed with the old labels.
+    """
+    def _run():
+        while True:
+            time.sleep(MATERIAL_TTL)
+            try:
+                with _material_lock:
+                    _material["exp"] = 0                 # force a re-read
+                with _dau_lock:
+                    _dau["exp"] = 0                      # traffic too
+                with _funnel_lock:
+                    _funnel["exp"] = 0                   # and the funnel
+                try:
+                    get_dau_series()
+                except Exception as err:
+                    dbm.log(f"DAU refresh: {type(err).__name__}: {err}")
+                try:
+                    get_funnel_rows(block=True)          # this thread may block
+                except Exception as err:
+                    dbm.log(f"Funnel refresh: {type(err).__name__}: {err}")
+                mapping = _effective_material_map()
+                ds = _dataset["ds"]
+                if ds is not None and mapping:
+                    matched = ds.attach_material_type(mapping)
+                    with _cache_lock:
+                        _summary_cache.clear()
+                        _component_cache.clear()
+                    _schedule_warm("the material-type refresh")
+                    dbm.log(f"Material types re-applied to the live dataset: "
+                            f"{matched:,} of {ds.n:,} rows")
+            except Exception as err:
+                dbm.log(f"Material refresh thread: {type(err).__name__}: {err}")
+
+    threading.Thread(target=_run, name="material-refresh", daemon=True).start()
+    dbm.log(f"Material-type refresher started (every {MATERIAL_TTL}s)")
 
 
 def _effective_material_map():
@@ -513,48 +1192,59 @@ def _effective_material_map():
 def get_bundle_map():
     """Load the bundle→component mapping once (small table); refresh after TTL.
 
+    Fail-soft: if Trino is unreachable (VPN down) the previously loaded map
+    keeps serving and the retry is deferred, so the Component page stays up.
+
     Returns { product_variant_id(str): [ {cid, title, qb, ratio, sku, ptype, status, mtype}, ... ] }.
     """
     with _bundle_lock:
         if _bundle_map["map"] is not None and _bundle_map["exp"] > _now():
             return _bundle_map["map"]
         dbm.log("Loading bundle->component mapping...")
-        sql = dbm.build_bundle_mapping_query()
-        conn = dbm.trino_prod_conn()
         try:
-            cur = conn.cursor()
-            t0 = _now()
-            cur.execute(sql)
-            recs = cur.fetchall()
-            cols = [c[0] for c in cur.description]
-        finally:
+            sql = dbm.build_bundle_mapping_query()
+            conn = dbm.trino_prod_conn()
             try:
-                conn.close()
-            except Exception:
-                pass
-        m = {}
-        for rec in recs:
-            r = dict(zip(cols, rec))
-            pvid = r.get("product_variant_id")
-            if pvid is None:
-                continue
-            m.setdefault(str(pvid), []).append({
-                "cid": r.get("component_product_variant_id"),
-                "title": r.get("title_component"),
-                # Keep NULLs as None; component_summary coalesces them the way
-                # the component-level query does (quantity 1, ratio 1.0).
-                "qb": float(r["quantity_bundle"]) if r.get("quantity_bundle") is not None else 1.0,
-                "ratio": float(r["mrp_ratio"]) if r.get("mrp_ratio") is not None else None,
-                "sku": r.get("component_sku_code"),
-                "ptype": r.get("component_product_type"),
-                "status": r.get("component_status"),
-                "mtype": r.get("component_product_material_type"),
-            })
-        _bundle_map["map"] = m
-        _bundle_map["exp"] = _now() + API_CACHE_TTL
-        links = sum(len(v) for v in m.values())
-        dbm.log(f"Bundle map ready: {len(m)} variants, {links} component links in {_now()-t0:.1f}s")
-        return m
+                cur = conn.cursor()
+                t0 = _now()
+                cur.execute(sql)
+                recs = cur.fetchall()
+                cols = [c[0] for c in cur.description]
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            m = {}
+            for rec in recs:
+                r = dict(zip(cols, rec))
+                pvid = r.get("product_variant_id")
+                if pvid is None:
+                    continue
+                m.setdefault(str(pvid), []).append({
+                    "cid": r.get("component_product_variant_id"),
+                    "title": r.get("title_component"),
+                    # Keep NULLs as None; component_summary coalesces them the way
+                    # the component-level query does (quantity 1, ratio 1.0).
+                    "qb": float(r["quantity_bundle"]) if r.get("quantity_bundle") is not None else 1.0,
+                    "ratio": float(r["mrp_ratio"]) if r.get("mrp_ratio") is not None else None,
+                    "sku": r.get("component_sku_code"),
+                    "ptype": r.get("component_product_type"),
+                    "status": r.get("component_status"),
+                    "mtype": dbm.canonical_material_type(r.get("component_product_material_type")),
+                })
+            _bundle_map["map"] = m
+            _bundle_map["exp"] = _now() + API_CACHE_TTL
+            links = sum(len(v) for v in m.values())
+            dbm.log(f"Bundle map ready: {len(m)} variants, {links} component links in {_now()-t0:.1f}s")
+        except Exception as err:
+            kept = len(_bundle_map["map"]) if _bundle_map["map"] else 0
+            _bundle_map["exp"] = _now() + 300   # retry after 5 min
+            dbm.log(f"Bundle map FAILED ({type(err).__name__}: {err}); "
+                    f"keeping {kept} previously loaded entries")
+            if _bundle_map["map"] is None:
+                _bundle_map["map"] = {}
+        return _bundle_map["map"]
 
 
 # Order-side dimensions carried down onto each component. A component can be
@@ -640,7 +1330,7 @@ def component_summary(filters, limit=2000):
                     # The sheet is the business's revised classification and
                     # overrides gold_product_variants.product_material_type,
                     # which it genuinely disagrees with for some components.
-                    "study_material_type": mmap.get(str(cid)) or c["mtype"],
+                    "study_material_type": mmap.get(str(cid)) or dbm.canonical_material_type(c["mtype"]),
                     "qty_component": 0.0, "sales_component": 0.0, "bundles": 0,
                     "_dims": [{} for _ in dim_cols],
                 }
@@ -705,7 +1395,10 @@ def component_summary(filters, limit=2000):
 
     out = {"rows": rows, "totals": totals, "materialTypes": material_types}
     with _cache_lock:
-        _component_cache[key] = (_now() + API_CACHE_TTL, out)
+        # A reload that finished while this ran has already cleared the cache;
+        # storing now would pin the OLD frame for API_CACHE_TTL.
+        if _dataset["ds"] is ds:
+            _component_cache[key] = (_now() + API_CACHE_TTL, out)
     return out
 
 
@@ -813,6 +1506,7 @@ def run_orders_query(days, limit):
     """
     slices = _month_slices(dbm.DATE_FROM)
     all_rows, t_start, last = [], _now(), None
+    gaps = []                                      # slices that could not be read
     dbm.log(f"Loading dataset in {len(slices)} monthly slices (newest first)…")
 
     for idx, (d_from, d_to) in enumerate(slices, 1):
@@ -841,19 +1535,43 @@ def run_orders_query(days, limit):
                     continue
                 break
         if last is not None:
-            break                                  # slice exhausted its retries
+            # A connection error means the NEXT slice will fail the same way (the
+            # VPN is down), so stop and let the caller report that clearly.
+            if _is_conn_error(last):
+                break
+            # Anything else is specific to THIS month — a source-side data or
+            # metadata fault, e.g. ICEBERG_INVALID_METADATA on one partition.
+            # Losing an old month must not take the whole dashboard down when
+            # every other month read fine, so record the gap and carry on.
+            # Slices run newest-first, so what survives is the recent data the
+            # default view actually uses. The gap is never silent: it travels
+            # back in meta.missingWindows and the UI banners it.
+            gaps.append({"from": d_from, "to": d_to or "now",
+                         "error": f"{type(last).__name__}: {last}"[:300]})
+            dbm.log(f"  slice {idx}/{len(slices)} {label} SKIPPED after retries "
+                    f"({type(last).__name__}) — continuing without it")
+            last = None
+            continue
 
     if last is not None:
         if _is_conn_error(last):
-            host = os.getenv("TRINO_HOST", "trino-data-replica-1.penpencil.co")
             raise RuntimeError(
-                f"Cannot reach Trino at {host}. The dashboard host must be on the PhysicsWallah "
-                f"network/VPN that can route to it (it resolves to a private 10.x address). "
-                f"Reconnect to the VPN/network and click Retry. (underlying: {last})")
+                f"Cannot reach the data warehouse. The dashboard host must be on the "
+                f"PhysicsWallah network/VPN. (underlying: {last})")
         raise last
 
+    # Every slice failed: there is nothing to serve, so this is a real outage.
+    if gaps and not all_rows:
+        raise RuntimeError(
+            "No data could be loaded — every monthly slice failed. First error: "
+            + gaps[0]["error"])
+
+    if gaps:
+        dbm.log(f"WARNING: dataset loaded WITHOUT {len(gaps)} month(s): "
+                + ", ".join(f"{g['from']}..{g['to']}" for g in gaps))
+
     truncated = bool(limit) and len(all_rows) >= limit
-    return all_rows, _now() - t_start, truncated
+    return all_rows, _now() - t_start, truncated, gaps
 
 
 def get_orders_payload(days, limit):
@@ -864,7 +1582,7 @@ def get_orders_payload(days, limit):
         if hit and hit[0] > _now():
             return hit[1]
 
-    rows, elapsed, truncated = run_orders_query(days, limit)
+    rows, elapsed, truncated, _gaps = run_orders_query(days, limit)
     payload = {
         "data": rows,
         "meta": {
@@ -910,6 +1628,33 @@ USING THE TOOL:
   this-month vs last-month) — one call per slice.
 - Match the user's words to dictionary values (e.g. "returns/RTO" -> statuses ["RTO/Lost"];
   "cash on delivery" -> payments ["COD"]). If a value the user names is not in the dictionary, say so.
+
+DEFINITIONS — follow these exactly so your numbers match the dashboard and the daily report:
+- "Revenue" and "orders" = the tool's top-level `revenue` / `revenueLakhs` / `orders`: cancelled and
+  returned/refunded lines are EXCLUDED (the dashboard's Final Revenue). Quote these by default.
+  Use the `gross` block ONLY if the user explicitly asks to include cancelled/returned orders, and say so.
+- Segments (filter `purchaseLevels`, group_by `segment`): 1P = PW Store + Shopify (own store);
+  3P = marketplaces (Flipkart, Amazon India/USA, Meesho, TikTok…); B2B = bulk/distributor sales,
+  which include credit notes as NEGATIVE revenue.
+- "Shopify", "PW Store", "Flipkart" etc. are `channels`. A SKU is a product variant id (UUID) — use
+  `skus`. A product or book name → `products` (keyword match); check the breakdown names you get back.
+- Show money in ₹ Lakh (L) or ₹ Crore (Cr) using `revenueLakhs` (100 L = 1 Cr), with exact counts.
+- Dates: today's date and the latest date with data are given in the user turn. Resolve "yesterday",
+  "this month", "MTD", "last month", "April to October" into explicit dateFrom/dateTo before calling.
+  ALWAYS state the exact date range you used. Marketplaces report late: the last 2–3 days are
+  incomplete (yesterday is often only 50–80% counted) — say so when the range includes them.
+- Never answer a numeric question from memory or from the snapshot when the tool can answer it.
+  If the question is ambiguous (e.g. which month), pick the most likely reading, state it, and answer.
+- If something is outside the data (profit, ad spend, inventory, traffic), say plainly it is not in
+  this dataset rather than guessing.
+- SHOPIFY DATA EXCLUDES cancelled, RTO, returned and exchanged lines (and cash/zero-value/plan items)
+  at source. So Shopify's RTO rate, cancellation rate and "pending" figures CANNOT be measured from
+  this dataset — they always come out ~0, which is NOT a real 0. Never report them as healthy or 0%.
+  Say they are not measurable here and point to the "1P Order Health" section of the daily report
+  (PW Store + Shopify: total, successful, cancelled, RTO, COD, prepaid). The same caution applies to
+  any 1P-only RTO/cancel question that is dominated by Shopify.
+- Only describe a trend ("rising", "declining", "up vs last month") if you actually queried both
+  periods and can quote both numbers. Every number in your answer must come from a tool result.
 
 HOW TO ANSWER:
 - Be sharp, specific and decision-oriented — an analyst, not a search box. Lead with the answer,
@@ -969,9 +1714,14 @@ def _build_chat_messages(question, context, history, data_dict=None):
             messages.append({"role": role, "content": text[:2000]})
 
     snapshot = json.dumps(context, ensure_ascii=False, default=str)[:4000]
+    # IST "today" — the model has no clock, and "yesterday"/"MTD" depend on it.
+    ist_now = datetime.datetime.utcnow() + datetime.timedelta(hours=5, minutes=30)
+    latest = (data_dict or {}).get("dateRange", {}).get("to")
+    when = (f"TODAY (IST): {ist_now:%Y-%m-%d (%A)}. Yesterday: "
+            f"{(ist_now - datetime.timedelta(days=1)):%Y-%m-%d}. Latest date with data: {latest or 'unknown'}.")
     messages.append({
         "role": "user",
-        "content": f"CURRENT DATA SNAPSHOT (the user's active view — a summary only; use query_orders "
+        "content": f"{when}\n\nCURRENT DATA SNAPSHOT (the user's active view — a summary only; use query_orders "
                    f"for the full dataset):\n```json\n{snapshot}\n```\n\nQuestion: {question}",
     })
     return messages
@@ -987,7 +1737,11 @@ def _groq_headers():
 
 
 # Dimensions the model may group results by (label -> aggregate DIM_COLS key).
-_GROUP_BY_KEYS = list(aggregate.DIM_COLS.keys()) + ["category"]  # "category" alias -> parent
+# City-level breakdowns are not offered to the third-party LLM (security review
+# F-21): state is the finest geography that leaves the network through Groq.
+_LLM_BLOCKED_DIMS = {"city"}
+_GROUP_BY_KEYS = ([k for k in aggregate.DIM_COLS if k not in _LLM_BLOCKED_DIMS]
+                  + ["category", "product", "sku", "subCategory", "segment"])  # "category" alias -> parent
 
 
 # Filter fields exposed to the model (key -> column). Curated + low-cardinality
@@ -999,6 +1753,7 @@ _DICT_FIELDS = {
     "couriers": "delivery_partner", "orderTypes": "order_type", "warehouses": "warehouse",
     "oms": "oms", "purchaseLevels": "purchase_level",
     "finCats": "finance_exam_category", "orderCats": "order_category",
+    "materialTypes": "material_type",
 }
 
 
@@ -1042,7 +1797,8 @@ def build_data_dictionary(ds):
         "dateRange": {"from": ds.min_date, "to": ds.max_date},
         "totalRowsInDataset": ds.n,
         "filterFields": fields,
-        "alsoFilterable": "coupons (pass exact code), warehouses, city — pass as free-text values even if not listed above.",
+        "alsoFilterable": "coupons (pass exact code), warehouses — pass as free-text values even if not "
+                          "listed above; products (name keywords) and skus (exact codes).",
         "groupByOptions": _GROUP_BY_KEYS,
     }
     _dict_cache["sig"] = sig
@@ -1087,12 +1843,21 @@ def _chat_tools_spec():
                             "finCats": {"type": "array", "items": {"type": "string"}},
                             "orderCats": {"type": "array", "items": {"type": "string"}},
                             "coupons": {"type": "array", "items": {"type": "string"}},
+                            "materialTypes": {"type": "array", "items": {"type": "string"},
+                                              "description": "Product type, e.g. Authored, Non Authored, "
+                                                             "Module, Stationery (see dictionary)."},
+                            "products": {"type": "array", "items": {"type": "string"},
+                                         "description": "Product name keywords; matches any product whose "
+                                                        "name CONTAINS the text (case-insensitive)."},
+                            "skus": {"type": "array", "items": {"type": "string"},
+                                     "description": "Exact SKU codes (product variant id UUID or SKU code)."},
                         },
                     },
                     "group_by": {"type": "string",
-                                 "description": "Optional dimension to break results down by, e.g. "
-                                                "channel, state, city, category, courier, warehouse, "
-                                                "brand, coupon, payment, orderType, orderStatus, itemStatus."},
+                                 "description": "Optional dimension to break results down by: channel, "
+                                                "segment (1P/3P/B2B), category, subCategory, product, sku, "
+                                                "materialType, state, courier, warehouse, brand, coupon, "
+                                                "payment, orderType, orderStatus, itemStatus."},
                     "date_granularity": {"type": "string", "enum": ["day", "week", "month"],
                                          "description": "Optional time series granularity."},
                     "limit": {"type": "integer",
@@ -1113,63 +1878,194 @@ def _rnd(v):
     return round(v, 2) if isinstance(v, float) else v
 
 
+#: Extra group_by keys for the chatbot only (not dashboard dimensions).
+_CHAT_EXTRA_DIMS = {"product": "product_name", "sku": "product_variant_id",
+                    "subCategory": "sub_cat_name", "segment": "purchase_level"}
+
+
+def _chat_net_mask(df):
+    """Rows the dashboard counts as revenue ("Final Revenue"): drop cancelled and
+    returned/refunded lines — the same rule as aggregate.metrics()' netRevenue."""
+    keep = ~df["item_status_group"].isin(aggregate.NET_REV_EXCLUDED_GROUPS)
+    if "has_cancelled_date" in df.columns:
+        keep &= df["has_cancelled_date"] == 0
+    return keep.to_numpy()
+
+
+def _chat_product_filter(df, filters):
+    """products: case-insensitive substring on product_name (any of);
+    skus: exact match on product_variant_id or vco_sku_code (any of)."""
+    prods = [str(p).strip().lower() for p in (filters.get("products") or []) if str(p).strip()]
+    skus = [str(s).strip().lower() for s in (filters.get("skus") or []) if str(s).strip()]
+    if prods and "product_name" in df.columns:
+        name = df["product_name"].astype("string").str.lower().fillna("")
+        m = None
+        for p in prods:
+            hit = name.str.contains(p, regex=False)
+            m = hit if m is None else (m | hit)
+        df = df[m.to_numpy()]
+    if skus:
+        m = None
+        for col in ("product_variant_id", "vco_sku_code"):
+            if col in df.columns:
+                hit = df[col].astype("string").str.strip().str.lower().isin(skus).fillna(False)
+                m = hit if m is None else (m | hit)
+        if m is not None:
+            df = df[m.to_numpy()]
+    return df
+
+
+def _chat_breakdown(df, col, limit):
+    n = df[_chat_net_mask(df)]
+    if col not in n.columns or not len(n):
+        return []
+    g = (n.groupby(col, observed=True)
+          .agg(orders=("_oid", "nunique"), qty=("qty", "sum"), revenue=("final_revenue", "sum"))
+          .sort_values("revenue", ascending=False))
+    tot = float(n["final_revenue"].sum()) or 1.0
+    return [{"name": str(k), "orders": int(r.orders), "qty": _rnd(float(r.qty)),
+             "revenue": round(float(r.revenue)), "revenueLakhs": round(float(r.revenue) / 1e5, 2),
+             "revSharePct": round(float(r.revenue) / tot * 100, 1)}
+            for k, r in g.head(limit).iterrows()]
+
+
+def _chat_series(df, gran):
+    import pandas as pd
+    n = df[_chat_net_mask(df)]
+    if not len(n):
+        return []
+    d = pd.to_datetime(n["order_date"], errors="coerce")
+    key = {"day": d.dt.strftime("%Y-%m-%d"),
+           "week": (d - pd.to_timedelta(d.dt.weekday, unit="D")).dt.strftime("%Y-%m-%d"),
+           "month": d.dt.strftime("%Y-%m")}[gran]
+    g = n.assign(_p=key.to_numpy()).groupby("_p").agg(
+        orders=("_oid", "nunique"), revenue=("final_revenue", "sum"))
+    return [{"period": str(k), "orders": int(r.orders), "revenue": round(float(r.revenue)),
+             "revenueLakhs": round(float(r.revenue) / 1e5, 2)} for k, r in g.iterrows()][-62:]
+
+
 def run_chat_tool(ds, name, args):
     """Execute a tool call against the full in-memory dataset; return a COMPACT
-    JSON-able dict (kept small so the follow-up Groq request stays within limits)."""
+    JSON-able dict (kept small so the follow-up Groq request stays within limits).
+
+    Revenue and orders are reported the way the dashboard and daily report show
+    them (cancelled + returned/refunded lines excluded). Gross figures are
+    included separately, clearly labelled, for "including cancelled" questions.
+    """
     if name != "query_orders":
         return {"error": f"unknown tool: {name}"}
     args = args or {}
-    filters = args.get("filters") or {}
-    df = ds._sub(filters)
+    filters = dict(args.get("filters") or {})
+    df = ds._sub({k: v for k, v in filters.items() if k not in ("products", "skus")})
+    df = _chat_product_filter(df, filters)
     M = ds.metrics(df)
+    net = M.get("netRevenue", 0.0)
     result = {
         "filters": filters,
-        "matchedOrders": M.get("orders", 0),
-        "metrics": {k: _rnd(M[k]) for k in _TOOL_METRIC_KEYS if k in M},
+        "dataThrough": ds.max_date,
+        # Headline figures — these match the dashboard. Quote these by default.
+        "orders": M.get("netOrders", 0),
+        "revenue": round(net),
+        "revenueLakhs": round(net / 1e5, 2),
+        "qty": _rnd(M.get("netQty", 0.0)),
+        "aov": round(net / M["netOrders"]) if M.get("netOrders") else 0,
+        # Gross = every line incl. cancelled/returned. Only for questions that ask for it.
+        "gross": {"ordersInclCancelled": M.get("orders", 0), "revenueInclCancelled": round(M.get("rev", 0.0)),
+                  "cancelledOrReturnedRevenue": round(M.get("excludedRevenue", 0.0))},
+        "health": {k: _rnd(M[k]) for k in ("delivered", "rto", "cancelled", "inTransit", "delivRate",
+                                            "rtoRate", "cancelRate", "discPct", "asp")
+                   if k in M},
+        "paymentLines": {"prepaid": M.get("prepaid", 0), "cod": M.get("cod", 0)},
     }
+    if not M.get("orders"):
+        result["note"] = "No orders match these filters."
     gb = args.get("group_by")
     if gb:
         key = "parent" if gb == "category" else gb
-        col = aggregate.DIM_COLS.get(key)
+        col = None if key in _LLM_BLOCKED_DIMS else (_CHAT_EXTRA_DIMS.get(key) or aggregate.DIM_COLS.get(key))
         if col:
-            limit = max(1, min(int(args.get("limit") or 12), 25))
-            rows = ds.group(df, col, limit=limit)
+            limit = max(1, min(int(args.get("limit") or 15), 30))
             result["breakdownBy"] = gb
-            result["breakdown"] = [
-                {"name": r.get("name"), "orders": r.get("orders"),
-                 "qty": _rnd(r.get("qty", 0)), "revenue": round(r.get("revenue", 0)),
-                 "revSharePct": round(r.get("revShare", 0), 1)}
-                for r in rows]
+            result["breakdown"] = _chat_breakdown(df, col, limit)
         else:
             result["breakdownError"] = f"unknown group_by '{gb}'; valid: {_GROUP_BY_KEYS}"
     gran = args.get("date_granularity")
     if gran in ("day", "week", "month"):
-        series = ds.by_date(df, gran)[-60:]  # cap points sent back to the model
-        result["timeSeries"] = [
-            {"date": r.get("date"), "orders": r.get("orders"), "revenue": round(r.get("revenue", 0))}
-            for r in series]
+        result["timeSeries"] = _chat_series(df, gran)
     return result
 
 
-TOOL_RESULT_CAP = 3000   # max chars per tool result fed back to the model
+TOOL_RESULT_CAP = 9000   # max chars per tool result fed back to the model (a cut JSON misleads it)
+
+
+# Groq's free tier allows only 8,000 tokens/minute PER MODEL, and one question
+# (system prompt + data dictionary + tool round trip) uses most of that — so a
+# second question inside the same minute got 429 and the chat fell over (25 Nov
+# 2026). Each model has its OWN allowance, so on 429 we move to the next model
+# and only wait when every one of them is cooling down.
+GROQ_FALLBACK_MODELS = [m.strip() for m in os.getenv(
+    "GROQ_FALLBACK_MODELS", "qwen/qwen3.8-27b,openai/gpt-oss-20b").split(",") if m.strip()]
+_model_cool_until = {}          # model -> epoch seconds when its token allowance is back
+_model_cool_lock = threading.Lock()
+
+
+def _parse_reset(s):
+    """Groq reset strings: '40.83s', '1m26.4s', '577ms', or plain seconds."""
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?(?:([\d.]+)ms)?", s)
+    if not m:
+        return None
+    h, mi, sec, ms = m.groups()
+    return (int(h or 0) * 3600 + int(mi or 0) * 60 + float(sec or 0) + float(ms or 0) / 1000.0)
 
 
 def _groq_completion(messages, tools=None, tool_choice=None):
-    """One non-streaming chat completion. Returns the raw `message` dict."""
-    payload = {
-        "model": GROQ_MODEL,
-        "messages": messages,
-        "temperature": GROQ_TEMPERATURE,
-        "max_tokens": GROQ_MAX_TOKENS,
-        "stream": False,
-    }
+    """One non-streaming chat completion. Returns the raw `message` dict.
+
+    Tries GROQ_MODEL first, then GROQ_FALLBACK_MODELS, skipping any model that is
+    rate-limited; if all are, waits (at most ~30s per round) for the soonest one.
+    """
+    import urllib.error
+    models = [GROQ_MODEL] + [m for m in GROQ_FALLBACK_MODELS if m != GROQ_MODEL]
+    base = {"messages": messages, "temperature": GROQ_TEMPERATURE,
+            "max_tokens": GROQ_MAX_TOKENS, "stream": False}
     if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = tool_choice or "auto"
-    body = json.dumps(payload, ensure_ascii=False)
-    dbm.log(f"groq req: {len(body)//1024}KB, {len(messages)} msgs, tools={'y' if tools else 'n'}")
-    resp = _http_json_post(GROQ_API_URL, _groq_headers(), payload)
-    return resp["choices"][0]["message"]
+        base["tools"] = tools
+        base["tool_choice"] = tool_choice or "auto"
+    size_kb = len(json.dumps(base, ensure_ascii=False)) // 1024
+    last_err = None
+    for _round in range(3):
+        for model in models:
+            with _model_cool_lock:
+                if _model_cool_until.get(model, 0) > time.time():
+                    continue
+            payload = dict(base, model=model)
+            dbm.log(f"groq req ({model}): {size_kb}KB, {len(messages)} msgs, tools={'y' if tools else 'n'}")
+            try:
+                resp = _http_json_post(GROQ_API_URL, _groq_headers(), payload)
+                return resp["choices"][0]["message"]
+            except urllib.error.HTTPError as err:
+                last_err = err
+                if err.code != 429:
+                    raise
+                hdr = err.headers or {}
+                wait = (_parse_reset(hdr.get("retry-after"))
+                        or _parse_reset(hdr.get("x-ratelimit-reset-tokens")) or 30.0)
+                with _model_cool_lock:
+                    _model_cool_until[model] = time.time() + min(wait, 90.0) + 0.5
+                dbm.log(f"groq 429 on {model}; cooling {wait:.0f}s, trying next model")
+        with _model_cool_lock:
+            soonest = min((_model_cool_until.get(m, 0) for m in models), default=0)
+        pause = max(1.0, min(soonest - time.time(), 30.0))
+        dbm.log(f"groq: every model rate-limited; waiting {pause:.0f}s")
+        time.sleep(pause)
+    raise last_err or RuntimeError("groq: no model available")
 
 
 def groq_chat_iter(question, context, history):
@@ -1266,8 +2162,96 @@ def _chat_rate_ok(ip):
         return True
 
 
+class _BodyTooLarge(Exception):
+    pass
+
+
+# ── Request schema checks (security review F-27) ────────────────────────────
+#  Every POST body is checked BEFORE any handler reads it: it must be a JSON
+#  object, known fields must have the right type and a sane size, and the
+#  whole document has bounded depth / list length / string length. A bad
+#  request gets a plain 400 naming the field, never a 500 or a half-run query.
+_MAX_DEPTH, _MAX_LIST, _MAX_STR = 5, 10000, 10000
+
+# field -> (allowed types, max length for str/list, (min, max) for numbers)
+_STR, _INT, _BOOL, _DICT, _LIST = (str,), (int,), (bool,), (dict,), (list,)
+_FIELD_RULES = {
+    "/auth/register": {"email": (_STR, 254), "password": (_STR, 256)},
+    "/auth/login":    {"email": (_STR, 254), "password": (_STR, 256)},
+    "/auth/forgot":   {"email": (_STR, 254)},
+    "/auth/reset":    {"email": (_STR, 254), "code": (_STR, 32), "password": (_STR, 256)},
+    "/chat":          {"question": (_STR, 4000), "message": (_STR, 4000), "context": (_DICT, None),
+                       "history": (_LIST, 50), "stream": (_BOOL, None)},
+    "/export-summary": {"kind": (_STR, 40), "filters": (_DICT, None)},
+    "/export":        {"search": (_STR, 100), "filters": (_DICT, None)},
+    "/rows":          {"search": (_STR, 100), "filters": (_DICT, None),
+                       "offset": (_INT, None, (0, 10_000_000)), "limit": (_INT, None, (1, 2000))},
+    "/summary":       {"filters": (_DICT, None)},
+    "/components":    {"filters": (_DICT, None)},
+}
+
+
+def _shape_error(v, depth=0, where="body"):
+    """Bounded depth / list / string size for any JSON value."""
+    if depth > _MAX_DEPTH:
+        return f"{where} is nested too deeply"
+    if isinstance(v, str):
+        return f"{where} is too long" if len(v) > _MAX_STR else None
+    if isinstance(v, list):
+        if len(v) > _MAX_LIST:
+            return f"{where} has too many items"
+        for i, x in enumerate(v):
+            err = _shape_error(x, depth + 1, f"{where}[{i}]")
+            if err:
+                return err
+        return None
+    if isinstance(v, dict):
+        if len(v) > 500:
+            return f"{where} has too many keys"
+        for k, x in v.items():
+            err = _shape_error(x, depth + 1, f"{where}.{k}")
+            if err:
+                return err
+        return None
+    if v is None or isinstance(v, (bool, int, float)):
+        return None
+    return f"{where} has an unsupported type"
+
+
+def _validate_body(path, body):
+    """Return a short reason string if the body is invalid, else None."""
+    if not isinstance(body, dict):
+        return "body must be a JSON object"
+    err = _shape_error(body)
+    if err:
+        return err
+    rules = next((r for suffix, r in _FIELD_RULES.items() if path.endswith(suffix)), {})
+    for field, rule in rules.items():
+        if field not in body or body[field] is None:
+            continue
+        types, max_len = rule[0], rule[1]
+        val = body[field]
+        # bool is a subclass of int; do not let True pass as a number.
+        if types is _INT and (isinstance(val, bool) or not isinstance(val, int)):
+            # Accept a numeric string such as "200" from older clients.
+            if isinstance(val, str) and val.strip().isdigit():
+                val = int(val.strip())
+                body[field] = val
+            else:
+                return f"{field} must be a whole number"
+        elif types is not _INT and not isinstance(val, types):
+            return f"{field} has the wrong type"
+        if max_len is not None and len(val) > max_len:
+            return f"{field} is too long"
+        if len(rule) > 2 and not (rule[2][0] <= val <= rule[2][1]):
+            return f"{field} is out of range"
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PWTrinoAPI/1.0"
+    # F-19: a slow or idle client cannot hold a worker thread forever.
+    timeout = int(os.getenv("API_SOCKET_TIMEOUT", "120"))
 
     # ── helpers ──
     def _cors(self):
@@ -1299,6 +2283,46 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status, message):
         self._send_json(status, json.dumps({"error": message}).encode("utf-8"))
 
+    def _internal_error(self, what, err):
+        """Full detail to the server log only; the client gets a reference id
+        (security review F-14 — no exception text or hostnames in responses)."""
+        ref = secrets.token_hex(4)
+        dbm.log(f"ERROR /{what} ref={ref}: {err}")
+        self._error(500, f"Could not load {what} right now (ref {ref}). Please retry.")
+
+    def _is_direct_local(self):
+        peer = self.client_address[0] if self.client_address else ""
+        if peer not in ("127.0.0.1", "::1"):
+            return False
+        return not any(self.headers.get(h) for h in _FORWARD_HEADERS)
+
+    def _proxy_ok(self):
+        if not API_PROXY_KEY:
+            return False
+        got = self.headers.get("X-PW-Proxy-Key") or ""
+        return hmac.compare_digest(got.encode(), API_PROXY_KEY.encode())
+
+    def _caller_allowed(self, path):
+        """F-01: only the gated Vercel proxy or a local script may call the API.
+        /health stays open — it carries no data and the watchdogs poll it."""
+        if path.endswith("/health") or path == "/health":
+            return True
+        if self._is_direct_local() or self._proxy_ok():
+            return True
+        dbm.log(f"AUDIT refused unauthenticated {self.command} {path} from {self._client_id()}")
+        self._error(401, "authentication required")
+        return False
+
+    def _client_id(self):
+        """Identity for rate limiting (F-10). The viewer's email is trusted only
+        when the proxy key proves it came from our gated proxy; otherwise the
+        real socket peer, never a client-supplied X-Forwarded-For."""
+        if self._proxy_ok():
+            user = (self.headers.get("X-PW-User") or "").strip().lower()
+            if user:
+                return f"user:{user}"
+        return f"peer:{self.client_address[0] if self.client_address else '?'}"
+
     def _send_csv(self, csv_text, filename):
         data = csv_text.encode("utf-8")
         accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
@@ -1314,13 +2338,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(out)
 
-    def _read_json_body(self):
+    def _read_json_body(self):  # noqa: D401 - schema checks live in _validate_body
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = 0
-        if not length:
+        if length <= 0:
             return {}
+        if length > MAX_BODY_BYTES:
+            raise _BodyTooLarge()
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8")) or {}
@@ -1360,7 +2386,7 @@ class Handler(BaseHTTPRequestHandler):
                 emit({"error": "empty reply"})
             else:
                 self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
-            dbm.log(f"chat ({GROQ_MODEL}) {question[:50]!r} -> {produced} chars in {_now()-t0:.1f}s")
+            dbm.log(f"chat ({GROQ_MODEL}) {len(question)}-char question -> {produced} chars in {_now()-t0:.1f}s")
         except Exception as err:
             dbm.log(f"ERROR /chat: {err}")
             try:
@@ -1422,33 +2448,125 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return None, None
 
-    def _respond_summary(self, filters):
+    @staticmethod
+    def _parts_from(src):
+        """Read a `parts` request field into a validated tuple, or None for the
+        whole bundle. Accepts a list or a comma-separated string, plus the two
+        shorthands the client uses: 'core' and 'extra'. Unknown names are
+        dropped rather than erroring — an old client that asks for a part that
+        no longer exists should still get a usable bundle."""
+        raw = (src or {}).get("parts")
+        if not raw:
+            return None
+        names = raw.split(",") if isinstance(raw, str) else list(raw)
+        names = [str(n).strip() for n in names]
+        expanded = []
+        for n in names:
+            if n == "core":
+                expanded.extend(aggregate.Dataset.CORE_PARTS)
+            elif n == "extra":
+                expanded.extend(aggregate.Dataset.EXTRA_PARTS)
+            else:
+                expanded.append(n)
+        valid = [n for n in expanded if n in aggregate.Dataset.ALL_PARTS]
+        return tuple(sorted(set(valid))) or None
+
+    @staticmethod
+    def _dims_from(src):
+        """Read a `dims` request field into a validated tuple, or None for every
+        dimension. Same contract as _parts_from: unknown names are dropped."""
+        raw = (src or {}).get("dims")
+        if not raw:
+            return None
+        names = raw.split(",") if isinstance(raw, str) else list(raw)
+        valid = [str(n).strip() for n in names if str(n).strip() in aggregate.DIM_COLS]
+        return tuple(sorted(set(valid))) or None
+
+    @staticmethod
+    def _grans_from(src):
+        """Read a `grans` request field (day/week/month), or None for all."""
+        raw = (src or {}).get("grans")
+        if not raw:
+            return None
+        names = raw.split(",") if isinstance(raw, str) else list(raw)
+        valid = [str(n).strip() for n in names if str(n).strip() in aggregate.Dataset.GRANS]
+        return tuple(sorted(set(valid))) or None
+
+    def _respond_summary(self, filters, parts=None, dims=None, grans=None):
         try:
-            key = json.dumps(filters, sort_keys=True)
+            # `parts` and `dims` are both in the cache key: a core-only bundle
+            # and a full one are different responses for the same filters, and
+            # serving one for the other would silently hand a page half its
+            # data — likewise a bundle grouped on 3 dimensions vs all 20.
+            key = json.dumps({"f": filters, "p": sorted(parts) if parts else None,
+                              "d": sorted(dims) if dims else None,
+                              "g": sorted(grans) if grans else None}, sort_keys=True)
             with _cache_lock:
                 hit = _summary_cache.get(key)
                 if hit and hit[0] > _now():
                     return self._send_json(200, hit[1])
-            # Single-flight: serialize the heavy compute and re-check the cache
-            # after acquiring the lock, so stampeding duplicate requests reuse
-            # the first result instead of each recomputing (prevents the CPU
-            # thrash that caused 100s+ computes → 502).
-            with _compute_lock:
+            # Single-flight PER KEY: duplicate requests for this same bundle
+            # wait here and reuse the first result instead of each recomputing.
+            # The semaphore is what keeps the CPU from thrashing (the thing that
+            # turned a ~15s compute into 100s+ → 502) while still letting a
+            # different filter compute concurrently rather than queueing.
+            with _key_lock(key), _compute_slots:
                 with _cache_lock:
                     hit = _summary_cache.get(key)
                     if hit and hit[0] > _now():
                         return self._send_json(200, hit[1])
                 ds = get_dataset()
                 t0 = _now()
-                bundle = ds.summarize(filters)
+                timings = {}
+                # DuckDB-over-Parquet for the parts it covers (metrics/by/date).
+                # Returns None when the request needs anything else, so this is
+                # a pure accelerator — never a different answer.
+                bundle = None
+                # `engine: "pandas"` on a request forces the original path.
+                # Used to diff the two engines field-by-field on a live dataset
+                # without an 8-minute restart to flip an env var.
+                _engine = (filters or {}).pop("_engine", None) if isinstance(filters, dict) else None
+                # OFF by default. The DuckDB path is verified to return
+                # IDENTICAL numbers (5 filter shapes, every metric field, every
+                # dimension row, every date bucket) — but it runs inside the
+                # same process as the pandas frame, so the two compete for
+                # memory and it measured SLOWER in that setting than pandas on
+                # its own. It only pays off if the pandas frame goes away
+                # entirely, which means porting all twelve parts, not three.
+                # Set FASTPATH=1 to try it.
+                if _engine == "duckdb" or (
+                        _engine != "pandas" and os.getenv("FASTPATH", "0") == "1"):
+                    try:
+                        bundle = fastpath.summarize(filters, parts, dims=dims, grans=grans, ds=ds)
+                        if bundle is not None:
+                            timings["duckdb"] = _now() - t0
+                    except Exception as err:
+                        dbm.log(f"Fast path failed, using pandas ({type(err).__name__}: {err})")
+                        bundle = None
+                if bundle is None:
+                    bundle = ds.summarize(filters, parts=parts, timings=timings,
+                                          dims=dims, grans=grans)
+                # Travel any load gaps back with the data. Without this a month
+                # missing from the source reads as a month of zero sales.
+                _attach_extras(bundle, filters)
                 body = json.dumps(bundle, ensure_ascii=False, default=str).encode("utf-8")
                 with _cache_lock:
-                    _summary_cache[key] = (_now() + API_CACHE_TTL, body)
-                dbm.log(f"summary {key[:80]} -> {len(bundle['by'].get('channel', []))} chans in {_now()-t0:.2f}s")
+                    # On 2 Nov a snapshot build started on the old frame, the
+                    # reload cleared the cache mid-compute, and this store put
+                    # the stale bundle back for 3h — two refreshes published
+                    # data a day behind. Only cache what the current frame made.
+                    if _dataset["ds"] is ds:
+                        _summary_cache[key] = (_now() + API_CACHE_TTL, body)
+                # Per-part timings make it obvious which aggregation is the slow
+                # one next time this gets tuned, instead of guessing.
+                slow = ", ".join(f"{k} {v:.1f}s" for k, v in
+                                 sorted(timings.items(), key=lambda kv: -kv[1])[:5] if v >= 0.5)
+                dbm.log(f"summary[{','.join(sorted(parts)) if parts else 'all'}] {key[:70]} "
+                        f"in {_now()-t0:.2f}s ({slow or 'all parts fast'})")
             self._send_json(200, body)
         except Exception as err:
             dbm.log(f"ERROR /summary: {err}")
-            self._error(500, f"summary failed: {err}")
+            self._internal_error("summary", err)
 
     def _respond_components(self, filters):
         try:
@@ -1466,7 +2584,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, body)
         except Exception as err:
             dbm.log(f"ERROR /components: {err}")
-            self._error(500, f"components failed: {err}")
+            self._internal_error("components", err)
 
     def _respond_export_summary(self, kind, filters):
         try:
@@ -1479,7 +2597,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(400, str(err))
         except Exception as err:
             dbm.log(f"ERROR /export-summary: {err}")
-            self._error(500, f"export-summary failed: {err}")
+            self._internal_error("export-summary", err)
 
     def _respond_export(self, filters, search=""):
         try:
@@ -1497,10 +2615,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             self.wfile.write(out)
-            dbm.log(f"export CSV: {len(csv_text)} chars")
+            # Audit trail for bulk exports (security review F-26): who, what, how much.
+            dbm.log(f"AUDIT export by={self._client_id()} rows={max(0, csv_text.count(chr(10)) - 1)} "
+                    f"filters={json.dumps(filters, sort_keys=True, default=str)[:300]}")
         except Exception as err:
             dbm.log(f"ERROR /export: {err}")
-            self._error(500, f"export failed: {err}")
+            self._internal_error("export", err)
 
     def _respond_rows(self, filters, offset=0, limit=200, search=""):
         try:
@@ -1512,18 +2632,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, json.dumps(page, ensure_ascii=False, default=str).encode("utf-8"))
         except Exception as err:
             dbm.log(f"ERROR /rows: {err}")
-            self._error(500, f"rows failed: {err}")
+            self._internal_error("rows", err)
 
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
-        body = self._read_json_body()
+        if not self._caller_allowed(path):
+            return
+        try:
+            body = self._read_json_body()
+        except _BodyTooLarge:
+            return self._error(413, "payload too large")
+        bad = _validate_body(path, body)
+        if bad:
+            return self._error(400, f"invalid request: {bad}")
         filters = body.get("filters", body) or {}
 
         # ── Auth ──
         # NOTE: there is no /auth/check (it disclosed account existence — report
         # F-22). The client picks Sign in vs Create account itself.
-        ip = self.headers.get("X-Forwarded-For") or self.client_address[0]
+        ip = self._client_id()
 
         def _auth_ok(email_, u_):
             """Common success path: bump stats, mint an expiring token, persist."""
@@ -1664,7 +2792,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 t0 = _now()
                 reply = groq_chat(question, context, history)
-                dbm.log(f"chat ({GROQ_MODEL}) {question[:60]!r} -> {len(reply)} chars in {_now()-t0:.2f}s")
+                dbm.log(f"chat ({GROQ_MODEL}) {len(question)}-char question -> {len(reply)} chars in {_now()-t0:.2f}s")
                 return self._send_json(200, json.dumps({
                     "reply": reply, "model": GROQ_MODEL,
                 }, ensure_ascii=False).encode("utf-8"))
@@ -1672,11 +2800,12 @@ class Handler(BaseHTTPRequestHandler):
                 dbm.log(f"ERROR /chat: {err}")
                 # 502 + fallback flag: the widget answers locally instead.
                 return self._send_json(502, json.dumps({
-                    "error": f"chat failed: {err}", "fallback": True,
+                    "error": "chat failed", "fallback": True,
                 }, ensure_ascii=False).encode("utf-8"))
 
         if path.endswith("/summary"):
-            return self._respond_summary(filters)
+            return self._respond_summary(filters, self._parts_from(body),
+                                         self._dims_from(body), self._grans_from(body))
 
         if path.endswith("/components"):
             return self._respond_components(filters)
@@ -1698,12 +2827,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
+        if not self._caller_allowed(path):
+            return
         qs = parse_qs(parsed.query)
 
         # Disguised static-looking read requests: /…/<endpoint>/<b64>.json
         ep, dp = self._disguised_route(path)
         if ep == "summary":
-            return self._respond_summary(dp.get("filters") or {})
+            return self._respond_summary(dp.get("filters") or {}, self._parts_from(dp),
+                                         self._dims_from(dp), self._grans_from(dp))
         if ep == "components":
             return self._respond_components(dp.get("filters") or {})
         if ep == "rows":
@@ -1723,12 +2855,22 @@ class Handler(BaseHTTPRequestHandler):
         # public, unauthenticated API.
 
         if path.endswith("/health") or path == "/health":
+            # Dataset state is reported here so an UNATTENDED caller can tell a
+            # reload in flight from a finished one. The dataset is served
+            # stale-while-revalidate: a request during a reload gets the OLD
+            # frame immediately. refresh-and-deploy.ps1 took that for "loaded"
+            # on 25 Sep, snapshotted data through 23 Sep and published it while
+            # the reload — which reached 25 Sep — was still running.
+            ds = _dataset.get("ds")
             self._send_json(200, json.dumps({
                 "status": "ok",
                 "engine": "trino",
                 "table": dbm.ORDERS_TABLE,
                 "defaultDays": API_DEFAULT_DAYS,
                 "maxLimit": API_MAX_LIMIT,
+                "datasetRefreshing": bool(_refresh_running),
+                "datasetRows": int(len(ds.df)) if ds is not None else 0,
+                "datasetMaxDate": getattr(ds, "max_date", None) if ds is not None else None,
             }).encode("utf-8"))
             return
 
@@ -1748,14 +2890,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, body)
             except Exception as err:
                 dbm.log(f"ERROR serving /orders: {err}")
-                self._error(500, f"query failed: {err}")
+                self._internal_error("orders", err)
             return
 
         # ── Read-only endpoints, GET variant (filters in ?filters=<json>) ──
         # Mirrors the POST handlers so the dashboard works behind proxies that
         # block POST. Same underlying handlers → identical responses.
         if path.endswith("/summary"):
-            return self._respond_summary(self._filters_from_qs(qs))
+            return self._respond_summary(self._filters_from_qs(qs),
+                                         self._parts_from({"parts": (qs.get("parts") or [None])[0]}),
+                                         self._dims_from({"dims": (qs.get("dims") or [None])[0]}),
+                                         self._grans_from({"grans": (qs.get("grans") or [None])[0]}))
 
         if path.endswith("/components"):
             return self._respond_components(self._filters_from_qs(qs))
@@ -1781,6 +2926,217 @@ class Handler(BaseHTTPRequestHandler):
         dbm.log("HTTP " + (fmt % a))
 
 
+# ── Filter cache warming ─────────────────────────────────────────────────────
+#  Measured on 18 Sep: a narrow filter is already quick (one month 1.13s, a
+#  single channel 0.53s) but a WIDE one is not (the full Apr-Sep window 10.31s,
+#  PW_Store across it 3.98s). The expensive part is the row filter plus seven
+#  group-bys over ~1.6M rows, and it is paid again on every click.
+#
+#  Those clicks are predictable — a channel from the Revenue by Channel table,
+#  a month, a segment — so compute them once after each dataset load and park
+#  them in the same cache a request would use. A warmed click is a dict lookup
+#  (~0.01s) instead of a recompute.
+#
+#  Deliberately bounded: it runs on ONE background thread behind the same
+#  semaphore as user requests, so it can never starve someone who is actually
+#  waiting, and it stops early if the dataset is swapped under it.
+
+
+def _warm_filters(ds):
+    """Precompute the bundles a user is most likely to ask for next."""
+    from datetime import date, timedelta
+    today = date.today()
+    yest = (today - timedelta(days=1)).isoformat()
+    base_excl = ["Cancelled", "cancelled", "Refunded", "returned", "Returned",
+                 "Shipped & Returned"]
+    # MIRRORS src/pageNeeds.js. Warming a different shape populates a cache key
+    # no page ever requests, so these must stay in step with that file.
+    #
+    # Only the Overview shape used to be warmed. Measured 24 Sep, with Overview
+    # fully warm at 0.06s: landing on any OTHER page cost 3.0-6.8s and filtering
+    # there 1.1-3.3s, because every one of them computed cold. Overview is one
+    # of eleven pages; warming it alone was warming an eighth of the product.
+    PAGE_SHAPES = (
+        ("overview", ("meta", "metrics", "by", "date", "customers"),
+         ("channel", "payment", "orderCategory", "orderStatus",
+          "parent", "materialType", "purchaseLevel")),
+        ("sku", ("meta", "metrics", "sku"), ()),
+        ("components", ("meta", "metrics", "hierarchy"), ()),
+        ("coupons", ("meta", "metrics", "couponStats"), ("coupon",)),
+        ("targets", ("meta", "metrics", "targetAchievement"), ()),
+        ("funnel", ("meta", "metrics", "date"), ()),
+        ("pendency", ("meta", "metrics", "pendency"),
+         ("orderStatus", "parent", "channel")),
+        ("geographic", ("meta", "metrics", "movers"), ("state", "city")),
+        ("fulfilment", ("meta", "metrics"),
+         ("orderStatus", "itemStatus", "courier", "warehouse")),
+        ("operations", ("meta", "metrics"),
+         ("warehouse", "courier", "oms", "orderType", "purchaseLevel", "brand")),
+        ("observations", ("meta", "metrics", "by", "date", "movers"),
+         ("brand", "courier", "finance", "materialType", "oms",
+          "parent", "state", "warehouse", "channel")),
+    )
+    parts, dims = PAGE_SHAPES[0][1], PAGE_SHAPES[0][2]
+
+    def f(**kw):
+        d = {"dateFrom": "2026-04-01", "dateTo": yest,
+             "lineStatusesExclude": list(base_excl)}
+        d.update(kw)
+        return d
+
+    combos = [f()]
+    # Warm the page's CLICK SURFACE, not a guess at it. Overview has exactly two
+    # click-to-filter tables — Revenue by Channel and the payment breakdown —
+    # and drillTo() replaces that one key against the default filters, so the
+    # resulting filter is precisely f(channels=[x]) / f(payments=[x]). Every
+    # value is warmed, not just the top few: the long tail is cheap (a narrow
+    # filter is ~0.5s) and a cold click is the one that feels slow.
+    sub = None
+    try:
+        sub = ds._sub(f())
+    except Exception:
+        pass
+    if sub is not None:
+        for col, key in (("vco_channel_name", "channels"),
+                         ("payment_sources", "payments")):
+            try:
+                for row in ds.group(sub, col):
+                    name = row.get("name")
+                    if name and name != "Unknown":
+                        combos.append(f(**{key: [name]}))
+            except Exception:
+                pass
+    # Month boundaries — the habitual date move. Last three whole months plus
+    # the current one, which is what MTD comparisons land on.
+    mstart = today.replace(day=1)
+    combos.append(f(dateFrom=mstart.isoformat(), dateTo=yest))
+    cursor = mstart
+    for _ in range(3):
+        end = cursor - timedelta(days=1)
+        combos.append(f(dateFrom=end.replace(day=1).isoformat(), dateTo=end.isoformat()))
+        cursor = end.replace(day=1)
+    for lvl in ("1P", "3P", "B2B"):
+        combos.append(f(purchaseLevels=[lvl]))
+
+    # Overview gets the full click surface; the other ten pages get the filter
+    # they are LANDED on plus the handful of channels anyone actually drills
+    # into. Warming all 19 combos on all 11 shapes would be ~200 computes and
+    # several minutes of CPU for combinations nobody opens.
+    top_channels = []
+    if sub is not None:
+        try:
+            rows = sorted(ds.group(sub, "vco_channel_name"),
+                          key=lambda r: -(r.get("revenue") or 0))
+            top_channels = [r["name"] for r in rows[:3]
+                            if r.get("name") and r["name"] != "Unknown"]
+        except Exception:
+            pass
+
+    jobs = [(flt, parts, dims) for flt in combos]
+    for _name, p_, d_ in PAGE_SHAPES[1:]:
+        jobs.append((f(), p_, d_))
+        jobs.extend((f(channels=[c]), p_, d_) for c in top_channels)
+
+    # WAIT for DAU and the funnel first. Both call _summary_cache.clear() when
+    # they land (bundles built before they arrive carry no `dau`/`funnel` key
+    # and would keep that for the whole TTL) — and they finish AFTER the dataset
+    # load that triggers this warm. Warming first therefore cached 19 bundles
+    # that were wiped seconds later: measured clicks stayed at ~0.9s median
+    # instead of the ~0.01s the warm was supposed to buy. Warm last, once the
+    # things that invalidate the cache have already fired.
+    # TRIGGER them, do not just wait. Both are fetched lazily, on the first
+    # request that needs them — and after a restart nothing has asked yet, so
+    # the warm sat through its full 10-minute timeout waiting for work that was
+    # never started, then warmed a cache their arrival promptly cleared.
+    try:
+        get_dau_series()            # non-blocking: starts the fetch, returns
+    except Exception:
+        pass
+    try:
+        get_funnel_rows(block=False)
+    except Exception:
+        pass
+
+    deadline = _now() + 600
+    while _now() < deadline:
+        dau_ready = _dau.get("series") is not None
+        fn_ready = bool(_funnel.get("rows"))
+        if dau_ready and fn_ready:
+            break
+        if _dataset["ds"] is not ds:
+            return
+        time.sleep(10)
+    else:
+        dbm.log("Warm: DAU/funnel still pending after 10 min — warming anyway "
+                "(their arrival will clear this cache, and the next load re-warms).")
+
+    # RESOLVE EVERY FUNNEL PERIOD FIRST — the warm's own worst enemy.
+    #
+    # A period query drops the cached bundles for its date window when it lands.
+    # That drop is already scoped to the window, but the default range IS the
+    # window nearly every warmed bundle uses, so the default period query wiped
+    # almost the whole warm. Measured 24 Sep: "59 of 59 bundles cached" and the
+    # cache held 18 — five period queries had landed inside the 137s warm, each
+    # deleting what came before it.
+    #
+    # They are triggered BY the windows being warmed, so they cannot be avoided,
+    # only sequenced. Resolve them up front, blocking, and by the time a bundle
+    # is built there is nothing left to invalidate it.
+    windows = []
+    for flt, _p, _d in jobs:
+        w = (flt.get("dateFrom"), flt.get("dateTo"))
+        if w[0] and w[1] and w not in windows:
+            windows.append(w)
+    tw = _now()
+    for d_from, d_to in windows:
+        if _dataset["ds"] is not ds:
+            return
+        try:
+            get_funnel_period(d_from, d_to, block=True)
+        except Exception as err:
+            dbm.log(f"Warm: funnel period {d_from}..{d_to} skipped "
+                    f"({type(err).__name__}: {err})")
+    if windows:
+        dbm.log(f"Warm: {len(windows)} funnel periods resolved in {_now()-tw:.1f}s "
+                f"(done BEFORE warming, so none of them can clear it)")
+
+    warmed = 0
+    t0 = _now()
+    for flt, p_, d_ in jobs:
+        if _dataset["ds"] is not ds:
+            dbm.log("Warm: dataset changed under us — stopping.")
+            break
+        key = json.dumps({"f": flt,
+                          "p": sorted(p_) if p_ else None,
+                          "d": sorted(d_) if d_ else None,
+                          "g": None}, sort_keys=True)
+        with _cache_lock:
+            if key in _summary_cache and _summary_cache[key][0] > _now():
+                continue
+        try:
+            with _compute_slots:
+                bundle = ds.summarize(flt, parts=p_, dims=d_)
+            # Same shape as a real response, or the warm poisons the cache with
+            # bundles that are missing dau/funnel.
+            _attach_extras(bundle, flt)
+            body = json.dumps(bundle, ensure_ascii=False, default=str).encode("utf-8")
+            with _cache_lock:
+                if _dataset["ds"] is not ds:
+                    break                   # same race as the request path
+                _summary_cache[key] = (_now() + API_CACHE_TTL, body)
+            warmed += 1
+        except Exception as err:
+            dbm.log(f"Warm: skipped one combo ({type(err).__name__}: {err})")
+    with _cache_lock:
+        dead = [k for k, v in _summary_cache.items() if v[0] <= _now()]
+        for k in dead:
+            del _summary_cache[k]
+        live = len(_summary_cache)
+    dbm.log(f"Warm: {warmed} of {len(jobs)} bundles cached in {_now()-t0:.1f}s "
+            f"across {len(PAGE_SHAPES)} page shapes "
+            f"(cache holds {live}, dropped {len(dead)} expired)")
+
+
 def _prewarm():
     """Warm the dataset + bundle map on boot so the first user isn't hit with the
     ~90s cold load. Runs in a background thread; failures are logged, not fatal."""
@@ -1791,9 +3147,46 @@ def _prewarm():
             get_bundle_map()
         except Exception as err:
             dbm.log(f"Prewarm: bundle map skipped ({err})")
+        # Traffic + funnel are their own queries; warm them here so the first
+        # visitor is not the one who waits (the funnel is ~137s cold).
+        try:
+            get_dau_series()
+        except Exception as err:
+            dbm.log(f"Prewarm: DAU skipped ({err})")
+        try:
+            rows = get_funnel_rows(block=True)
+            # Warm the deduplicated totals for the range the funnel covers, so
+            # the first visitor sees the real conversion rather than the
+            # summed-daily fallback.
+            if rows:
+                get_funnel_period(rows[0]["date"], rows[-1]["date"], block=True)
+        except Exception as err:
+            dbm.log(f"Prewarm: funnel skipped ({err})")
         dbm.log("Prewarm: ready.")
     except Exception as err:
         dbm.log(f"Prewarm failed (will load on first request): {err}")
+
+
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a cap on concurrent requests (F-19). Past the
+    cap a connection is closed straight away rather than spawning a thread."""
+    daemon_threads = True
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def main():
@@ -1801,10 +3194,14 @@ def main():
     if os.getenv("API_PREWARM", "").lower() in ("1", "true", "yes"):
         threading.Thread(target=_prewarm, daemon=True).start()
 
-    httpd = ThreadingHTTPServer((API_HOST, API_PORT), Handler)
+    # Keeps material types current on a clock rather than on traffic.
+    _start_material_refresher()
+
+    httpd = _BoundedHTTPServer((API_HOST, API_PORT), Handler)
     dbm.log(f"Trino API listening on http://{API_HOST}:{API_PORT}  "
             f"(defaultDays={API_DEFAULT_DAYS}, maxLimit={API_MAX_LIMIT}, cacheTTL={API_CACHE_TTL}s)")
-    dbm.log(f"  CORS origins: {'* (any)' if ALLOW_ANY_ORIGIN else ', '.join(API_ALLOWED_ORIGINS)}")
+    dbm.log(f"  CORS origins: {', '.join(API_ALLOWED_ORIGINS) or '(none)'}{' + localhost (API_DEV)' if API_DEV else ''}")
+    dbm.log(f"  proxy key: {'set - tunnel callers must present it' if API_PROXY_KEY else 'NOT SET - only direct local calls are served'}")
     dbm.log(f"  GET /api/v1/health")
     dbm.log(f"  GET /api/v1/orders?days={API_DEFAULT_DAYS}&limit={API_MAX_LIMIT}")
     dbm.log(f"  POST /api/v1/chat  (EcomWallah LLM: "

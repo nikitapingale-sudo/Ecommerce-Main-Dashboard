@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
 import { Menu, X, ChevronDown } from 'lucide-react';
+import { isHidden } from '../hiddenPages';
 
 const PAGE = {
   ecomwallah: { emoji:'🤖', label:'EcomWallah' },
   overview:   { emoji:'📊', label:'Overview' },
   observations:{ emoji:'🔎', label:'Observations' },
+  targets:    { emoji:'🎯', label:'Target vs Achieved' },
+  funnel:     { emoji:'🔻', label:'PW Store Funnel Analysis' },
   revenue:    { emoji:'💰', label:'Revenue' },
   channels:   { emoji:'📡', label:'Channels' },
   geographic: { emoji:'🗺️', label:'Geographic' },
@@ -20,10 +23,13 @@ const PAGE = {
 // than sitting near the bottom of the list.
 const GROUPS = [
   { title:'Assistant',        ids:['ecomwallah'] },
-  { title:'Analytics',        ids:['overview','observations','skusummary','components','revenue','channels','geographic'] },
+  { title:'Analytics',        ids:['overview','targets','funnel','observations','skusummary','components','revenue','channels','geographic'] },
   { title:'Catalog & Supply', ids:['products','coupons'] },
   { title:'Data',             ids:['rawdata'] },
-];
+]
+  // Hidden pages drop out of the nav; a group left with nothing in it goes too.
+  .map(g => ({ ...g, ids: g.ids.filter(id => !isHidden(id)) }))
+  .filter(g => g.ids.length);
 
 export default function Sidebar({ page, setPage }) {
   const [collapsed, setCollapsed] = useState(false);

@@ -18,7 +18,8 @@ export default defineConfig(({ command, mode }) => {
     },
 
     server: {
-      port: 5173, strictPort: false, open: true, cors: true,
+      // Loopback only, no cross-origin reads of the dev server (security review F-24).
+      host: '127.0.0.1', port: 5173, strictPort: false, open: true, cors: false,
       proxy: {
         '/api': {
           target: env.VITE_API_BASE_URL || 'http://localhost:8000',
@@ -39,7 +40,6 @@ export default defineConfig(({ command, mode }) => {
           manualChunks: {
             react:    ['react', 'react-dom'],
             recharts: ['recharts'],
-            xlsx:     ['xlsx'],
             lucide:   ['lucide-react'],
           },
         },
@@ -47,7 +47,7 @@ export default defineConfig(({ command, mode }) => {
     },
 
     optimizeDeps: {
-      include: ['react', 'react-dom', 'recharts', 'xlsx', 'lucide-react', 'date-fns'],
+      include: ['react', 'react-dom', 'recharts', 'lucide-react', 'date-fns'],
     },
 
     define: {

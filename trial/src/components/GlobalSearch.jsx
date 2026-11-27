@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Search, X, CornerDownLeft } from 'lucide-react';
 import { fmt } from '../utils/dataEngine';
+import { isHidden } from '../hiddenPages';
 
 // Entities we index from the current bundle → which page each jumps to.
 // Brand / Courier / Warehouse are not indexed: they only ever routed to the
@@ -13,7 +14,7 @@ const SOURCES = [
   { arr: b => b.by?.payment,   type: 'Payment',   page: 'channels',   icon: '💳', nameKey: 'name' },
   { arr: b => b.couponStats?.coupons, type: 'Coupon', page: 'coupons', icon: '🎟️', nameKey: 'coupon' },
   { arr: b => b.sku,           type: 'SKU',       page: 'skusummary', icon: '🏷️', nameKey: 'product_variant_name', alt: 'sku_code', cap: 3000 },
-];
+].filter(s => !isHidden(s.page));   // same reason: a hit that lands nowhere is worse than no hit
 
 const TYPE_COLOR = {
   Channel:'#2563eb', Category:'#7c3aed', State:'#0891b2', City:'#0e7490', Brand:'#db2777',
@@ -96,12 +97,15 @@ export default function GlobalSearch({ data, goto }) {
   return (
     <>
       {/* Trigger */}
-      <button onClick={() => setOpen(true)} title="Search everything (⌘K)" style={{
+      {/* On a phone this collapses to just the magnifier (see .gs-trigger in
+          index.css) — the placeholder and the ⌘K hint are desktop affordances
+          that were costing a third of the header width. */}
+      <button className="gs-trigger" onClick={() => setOpen(true)} title="Search everything (⌘K)" style={{
         display:'flex', alignItems:'center', gap:8, padding:'7px 12px', borderRadius:11, flexShrink:0,
         background:'var(--surface2)', border:'1px solid var(--border)', color:'var(--text3)', fontSize:12.5, minWidth:170 }}>
         <Search size={15} color="var(--accent)"/>
-        <span style={{ flex:1, textAlign:'left' }}>Search anything…</span>
-        <kbd style={{ fontSize:10, fontWeight:700, color:'var(--text3)', background:'var(--surface)', border:'1px solid var(--border)', borderRadius:5, padding:'1px 5px' }}>⌘K</kbd>
+        <span className="gs-label" style={{ flex:1, textAlign:'left' }}>Search anything…</span>
+        <kbd className="gs-kbd" style={{ fontSize:10, fontWeight:700, color:'var(--text3)', background:'var(--surface)', border:'1px solid var(--border)', borderRadius:5, padding:'1px 5px' }}>⌘K</kbd>
       </button>
 
       {/* Overlay */}

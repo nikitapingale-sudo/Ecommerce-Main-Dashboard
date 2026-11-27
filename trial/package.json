@@ -5,7 +5,7 @@
   "description": "PW Orders Intelligence Hub — Real-time orders analytics dashboard",
   "type": "module",
   "author": "PhysicsWallah Data Team",
-  "license": "UNLICENSED",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "dev": "vite --mode development",
     "build": "vite build --mode production",
@@ -28,13 +28,13 @@
     "lucide-react": "^0.383.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "recharts": "^2.12.7",
-    "xlsx": "^0.18.5"
+    "recharts": "^2.12.7"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.1",
     "dotenv": "^16.6.1",
-    "vite": "^5.3.1"
+    "playwright": "^1.63.0",
+    "vite": "^6.4.5"
   },
   "optionalDependencies": {
     "pg": "^8.22.0"

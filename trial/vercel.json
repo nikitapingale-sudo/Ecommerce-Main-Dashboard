@@ -4,8 +4,9 @@
   "outputDirectory": "dist",
   "framework": "vite",
   "rewrites": [
-    { "source": "/data/live/(.*)", "destination": "https://safer-packaging-vegetables-euros.trycloudflare.com/api/$1" },
-    { "source": "/api/(.*)", "destination": "https://safer-packaging-vegetables-euros.trycloudflare.com/api/$1" },
+    { "source": "/gate/(.*)", "destination": "/api/gate/$1" },
+    { "source": "/data/live/(.*)", "destination": "/api/tunnel?p=$1" },
+    { "source": "/api/(.*)", "destination": "/api/tunnel?p=$1" },
     { "source": "/(.*)", "destination": "/index.html" }
   ],
   "headers": [
@@ -35,7 +36,7 @@
         { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
         { "key": "Strict-Transport-Security", "value": "max-age=63072000; includeSubDomains; preload" },
         { "key": "Permissions-Policy", "value": "geolocation=(), camera=(), microphone=(), payment=()" },
-        { "key": "Content-Security-Policy", "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob:; font-src 'self' https://fonts.gstatic.com data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self'; connect-src 'self' https://*.trycloudflare.com" }
+        { "key": "Content-Security-Policy", "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob:; font-src 'self' https://fonts.gstatic.com data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self'; connect-src 'self'" }
       ]
     }
   ]
