@@ -16,6 +16,7 @@ const PAGE = {
   skusummary: { emoji:'🧾', label:'SKU Level Summary' },
   components: { emoji:'🧩', label:'Component Level Summary' },
   rawdata:    { emoji:'📋', label:'Raw Data' },
+  batches:    { emoji:'🎓', label:'Batches Info' },
 };
 
 // Grouped, collapsible nav sections. The two summaries sit directly under
@@ -25,6 +26,7 @@ const GROUPS = [
   { title:'Assistant',        ids:['ecomwallah'] },
   { title:'Analytics',        ids:['overview','targets','funnel','observations','skusummary','components','revenue','channels','geographic'] },
   { title:'Catalog & Supply', ids:['products','coupons'] },
+  { title:'Online Batches',   ids:['batches'] },
   { title:'Data',             ids:['rawdata'] },
 ]
   // Hidden pages drop out of the nav; a group left with nothing in it goes too.

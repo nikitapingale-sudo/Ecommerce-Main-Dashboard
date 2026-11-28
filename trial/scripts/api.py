@@ -63,6 +63,7 @@ import dbm        # reuse trino_prod_conn / build_query / transform_row
 import aggregate  # in-memory aggregation engine
 import fastpath   # DuckDB-over-Parquet accelerator for the heavy parts
 import b2b_sheet  # TEMPORARY: B2B channels sourced from a Google Sheet
+import batches    # Batches Info page (online batches: enrollments & collection)
 
 # Log lines can contain Unicode (·, emoji); a cp1252-redirected stdout on Windows
 # would otherwise raise mid-request. Make stdout/stderr UTF-8 + lenient.
@@ -2430,7 +2431,8 @@ class Handler(BaseHTTPRequestHandler):
     # (endpoint, params). Lets filtered requests masquerade as static files so
     # corporate web filters (which block query strings / extension-less URLs)
     # let them through. Returns (None, None) when the path isn't this shape.
-    _DISGUISED_ENDPOINTS = ("summary", "components", "rows", "export", "export-summary")
+    _DISGUISED_ENDPOINTS = ("summary", "components", "rows", "export", "export-summary",
+                            "batches")
 
     @classmethod
     def _disguised_route(cls, path):
@@ -2585,6 +2587,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as err:
             dbm.log(f"ERROR /components: {err}")
             self._internal_error("components", err)
+
+    def _respond_batches(self, filters):
+        try:
+            t0 = _now()
+            out = batches.payload(filters if isinstance(filters, dict) else {})
+            body = json.dumps(out, ensure_ascii=False, default=str).encode("utf-8")
+            dbm.log(f"batches -> {len(out['batches'])} batch rows in {_now()-t0:.2f}s")
+            self._send_json(200, body)
+        except Exception as err:
+            self._internal_error("batches", err)
 
     def _respond_export_summary(self, kind, filters):
         try:
@@ -2848,6 +2860,10 @@ class Handler(BaseHTTPRequestHandler):
         if ep == "export-summary":
             return self._respond_export_summary((dp.get("kind") or "").lower(),
                                                 dp.get("filters") or {})
+        if ep == "batches":
+            return self._respond_batches(dp.get("filters") or {})
+        if path.endswith("/batches"):
+            return self._respond_batches(self._filters_from_qs(qs))
 
         # NOTE: the /auth/users and /auth/log endpoints were removed — they
         # exposed the entire credential store and audit log without any
@@ -3209,6 +3225,10 @@ def main():
     if GROQ_API_KEY:
         dbm.log(f"    rate limit: {CHAT_RATE_MAX} msgs / {CHAT_RATE_WINDOW}s per IP"
                 if CHAT_RATE_MAX > 0 else "    rate limit: disabled")
+    # Batches Info page: its own small dataset, loaded in the background so the
+    # first visit is quick. Independent of the orders dataset.
+    batches.warm_async()
+    dbm.log("  GET  /api/v1/batches  (Batches Info: enrollments & collection per batch)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

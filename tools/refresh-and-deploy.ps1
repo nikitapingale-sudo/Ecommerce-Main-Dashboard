@@ -196,6 +196,9 @@ print('TIMEOUT waiting for %s' % ('dau/funnel' if want_funnel else 'dau')); sys.
     Say 'Building snapshots...'
     & python $snap 2>&1 | ForEach-Object { Say "  $_" }
     if ($LASTEXITCODE -ne 0) { Say 'Snapshot incomplete - NOT publishing.'; exit 1 }
+    # Batches Info page snapshot. Fail-soft: never blocks the orders publish.
+    $snapB = Join-Path $PSScriptRoot 'snap_batches.py'
+    if (Test-Path $snapB) { & python $snapB 2>&1 | ForEach-Object { Say "  $_" } }
 
     Say 'Rebuilding daily report CSV...'
     & python (Join-Path $trial 'scripts\daily_report.py') --csv --out (Join-Path $trial 'public\data\daily_report.csv') 2>&1 |

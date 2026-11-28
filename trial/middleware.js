@@ -11,7 +11,7 @@
 //  server-side and holds no browser session.
 // ─────────────────────────────────────────────────────────────────────────────
 export const config = {
-  matcher: ['/data/summary.json', '/data/components.json', '/data/f/:path*'],
+  matcher: ['/data/summary.json', '/data/components.json', '/data/batches.json', '/data/f/:path*'],
 };
 
 const enc = new TextEncoder();

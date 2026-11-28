@@ -433,6 +433,30 @@ export async function fetchComponents(filters = {}) {
   return res.json();
 }
 
+// Batches Info: online batches — enrollments & collection. Its own endpoint and
+// its own filters (scripts/batches.py); nothing shared with the orders bundle.
+// Unfiltered view falls back to the published snapshot when the API is down.
+export async function fetchBatches(filters = {}) {
+  const isDefault = !Object.values(filters).some(v => Array.isArray(v) ? v.length : v);
+  let res, netErr = null;
+  try {
+    res = await apiFetchRetry(apiUrl('/batches', { filters }));
+  } catch (err) {
+    netErr = err;
+  }
+  if (netErr || !res.ok) {
+    let detail = '';
+    if (!netErr) { try { detail = (await res.json()).error || ''; } catch { /* ignore */ } }
+    const why = netErr
+      ? (netErr.message || 'the backend is not reachable')
+      : `API ${res.status} ${res.statusText}${detail ? ` — ${detail}` : ''}`;
+    const snap = await tryStaticSnapshot('/data/batches.json');
+    if (snap) return { ...snap, _stale: { why, applied: isDefault } };
+    throw new Error(why);
+  }
+  return res.json();
+}
+
 // Download the FULL aggregated table (sku | coupons | components) as CSV,
 // computed server-side for the current filters (not just the on-screen rows).
 export async function downloadSummaryCsv({ kind, filters = {}, name } = {}) {

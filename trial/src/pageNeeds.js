@@ -59,6 +59,8 @@ export const PAGE_NEEDS = {
   // metrics — neither needs anything else out of the bundle.
   rawdata:  { parts: BASE_PARTS, dims: [] },
   actions:  { parts: BASE_PARTS, dims: [] },
+  // Batches Info fetches its own data (/batches); nothing from the orders bundle.
+  batches:  { parts: BASE_PARTS, dims: [] },
 };
 
 // Every part. Used only to record what a full snapshot response contains.

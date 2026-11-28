@@ -16,6 +16,7 @@ import ComponentSummaryPage from './pages/ComponentSummaryPage';
 import ObservationsPage from './pages/ObservationsPage';
 import TargetsPage from './pages/TargetsPage';
 import FunnelPage from './pages/FunnelPage';
+import BatchesPage from './pages/BatchesPage';
 import ChatWidget from './components/ChatWidget';
 import { isHidden } from './hiddenPages';
 import { needsFor, ALL_PARTS } from './pageNeeds';
@@ -42,7 +43,7 @@ const PAGE_LABELS = {
   skusummary:'🧾 SKU Level Summary', components:'🧩 Component Level Summary',
   geographic:'🗺️ Geographic', observations:'🔎 Observations',
   targets:'🎯 Target vs Achieved', funnel:'🔻 PW Store Funnel Analysis',
-  rawdata:'📋 Raw Data',
+  rawdata:'📋 Raw Data', batches:'🎓 Batches Info',
 };
 
 const PAGE_EYEBROW = {
@@ -53,6 +54,7 @@ const PAGE_EYEBROW = {
   observations:'WHAT THE DATA IS TELLING US',
   targets:'FY27 PLAN VS ACTUAL',
   funnel:'STOREFRONT JOURNEY & CONVERSION',
+  batches:'ONLINE BATCHES · ENROLLMENTS & COLLECTION',
 };
 
 function StateMsg({ title, sub, spinner, action, tone }) {
@@ -260,6 +262,7 @@ export default function App({ userEmail, onLogout }) {
       case 'coupons':    return <CouponsPage    {...p}/>;
       case 'ecomwallah': return <EcomWallahPage {...p}/>;
       case 'rawdata':    return <RawDataPage    {...p}/>;
+      case 'batches':    return <BatchesPage/>;
       default:           return <OverviewPage   {...p}/>;
     }
   };
@@ -312,8 +315,9 @@ export default function App({ userEmail, onLogout }) {
               : <>Updated <b style={{ color:'var(--text2)', fontWeight:600 }}>{updatedAt}</b></>}
           </div>
 
-          {/* FILTERS & PERIOD pill (opens the filter drawer) */}
-          <button className="app-filter" onClick={() => setFilterOpen(true)} style={{
+          {/* FILTERS & PERIOD pill (opens the filter drawer). Batches Info has
+              its own filters on the page; the orders drawer does not apply. */}
+          {page !== 'batches' && <button className="app-filter" onClick={() => setFilterOpen(true)} style={{
             display:'flex', alignItems:'center', gap:10, padding:'7px 13px', borderRadius:11, flexShrink:0,
             background:'var(--surface)', border:'1px solid var(--border)', boxShadow:'var(--shadow)', color:'var(--text)' }}>
             <SlidersHorizontal size={16} color="var(--accent)"/>
@@ -327,7 +331,7 @@ export default function App({ userEmail, onLogout }) {
               </div>
             </div>
             <ChevronDown size={15} color="var(--text3)"/>
-          </button>
+          </button>}
 
           {/* Avatar + logout menu */}
           <div className="app-avatar" style={{ position:'relative', flexShrink:0 }}>

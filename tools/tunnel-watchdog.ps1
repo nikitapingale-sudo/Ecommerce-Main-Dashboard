@@ -28,7 +28,13 @@ $repo    = Split-Path -Parent $PSScriptRoot
 $restart = Join-Path $PSScriptRoot 'restart-tunnel.ps1'
 $log     = Join-Path $env:TEMP 'pw-tunnel-watchdog.log'
 $state   = Join-Path $env:TEMP 'pw-tunnel-watchdog.state'
-$publicUrl = 'https://pw-orders-live.vercel.app/api/health'
+# Probe the ngrok domain directly. The Vercel URL cannot be used any more: since
+# the sign-in gate (F-01) /api/* on Vercel answers 401 to anyone without a
+# session, so the watchdog read every check as "dead" and bounced a healthy
+# tunnel up to 6 times a day - each bounce a burst of API 502s for viewers.
+# This is the same host Vercel's TUNNEL_URL points at (fixed ngrok domain).
+$publicUrl = 'https://scribe-unheard-ream.ngrok-free.dev/api/health'
+$probeHeaders = @{ 'ngrok-skip-browser-warning' = 'true' }
 
 function Say($m) {
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m
@@ -42,7 +48,7 @@ function Say($m) {
 $healthy = $false
 foreach ($i in 1..2) {
     try {
-        $r = Invoke-WebRequest -Uri $publicUrl -TimeoutSec 30 -UseBasicParsing
+        $r = Invoke-WebRequest -Uri $publicUrl -Headers $probeHeaders -TimeoutSec 45 -UseBasicParsing
         if ($r.StatusCode -eq 200) { $healthy = $true; break }
     } catch { Start-Sleep -Seconds 5 }
 }
@@ -64,7 +70,17 @@ try {
     $null = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/health' -TimeoutSec 15
     Say 'backend is up, so the tunnel is the problem'
 } catch {
-    Say 'backend is DOWN - not touching the tunnel. Start it with: python scripts/api.py'
+    # Start it rather than just reporting it: on 28 Nov the backend was down
+    # from boot until ~13:11 while this script logged "DOWN" twice and did
+    # nothing. run-backend.cmd is idempotent (exits if api.py is running), so a
+    # backend that is merely busy is never doubled up.
+    $runBackend = Join-Path $PSScriptRoot 'run-backend.cmd'
+    if (-not $WhatIf -and (Test-Path $runBackend)) {
+        Say 'backend is DOWN - starting it via run-backend.cmd; tunnel left alone'
+        Start-Process -FilePath $runBackend -WindowStyle Hidden
+    } else {
+        Say 'backend is DOWN - not touching the tunnel. Start it with: python scripts/api.py'
+    }
     exit 1
 }
 
@@ -117,7 +133,7 @@ if (Test-Path $runNgrok) {
 # ── Confirm the repair actually worked. ─────────────────────────────────────
 Start-Sleep -Seconds 5
 try {
-    $r = Invoke-WebRequest -Uri $publicUrl -TimeoutSec 40 -UseBasicParsing
+    $r = Invoke-WebRequest -Uri $publicUrl -Headers $probeHeaders -TimeoutSec 45 -UseBasicParsing
     if ($r.StatusCode -eq 200) { Say 'repaired - API is answering again'; exit 0 }
 } catch { }
 

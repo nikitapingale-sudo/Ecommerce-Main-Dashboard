@@ -30,3 +30,4 @@ trial/scripts/.b2b_sheet_hwm
 trial/scripts/.b2b_sheet_last_good.csv.gz
 trial/scripts/*.prof
 trial/scripts/daily_report_*.html
+trial/public/data/batches.json

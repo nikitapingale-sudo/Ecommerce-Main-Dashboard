@@ -706,7 +706,7 @@ ${fullMoney(m.delCharges)}`}/>
           <RankedBars colorKey="channels" format={fmtCr} exactFormat={fullMoney}
             onPick={(n) => drillTo && drillTo({ channels: [n] })}
             active={(filters?.channels || []).length === 1 ? filters.channels[0] : null}
-            items={byChan.slice(0, 8).map(c => ({ name: c.name, value: c.revenue }))}/>
+            items={byChan.map(c => ({ name: c.name, value: c.revenue }))}/>
         </Card>
         {/* DoD & WoW is only three rows, so this column came up short beside
             the eight-row channel card. Order Category fills that gap. */}
