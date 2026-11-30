@@ -27,13 +27,33 @@ const offLabel = (o) => OFFERING_LABEL[o] || o;
 
 const EMPTY_FILTERS = {
   dateFrom: '', dateTo: '', exams: [], finCats: [], offerings: [], batchTypes: [],
-  modes: [], statuses: [], languages: [], startFrom: '', startTo: '', search: '',
+  modes: [], statuses: [], languages: [], productLinks: [], startFrom: '', startTo: '', search: '',
 };
 
 const FILTER_DEFS = [
   ['exams', 'Exam'], ['finCats', 'Finance category'], ['offerings', 'Offering'],
   ['batchTypes', 'Batch type'], ['modes', 'Mode'], ['statuses', 'Status'], ['languages', 'Language'],
+  ['productLinks', 'Products attached'],
 ];
+
+/* Products attached to a batch (scripts/batches.py PRODUCTS_SQL). A link row is
+   [segment, packageType, status, catalogIndex, sellingPrice]. */
+const SEGMENT_LABEL = { ADDON: 'Add-on', FBT: 'Bought together (FBT)', PLAN_ITEM: 'Infinity Pro plan item' };
+const segLabel = (s) => SEGMENT_LABEL[s] || s;
+const PLINK_TONE = {
+  'Active products': ['var(--green-bg)', 'var(--green)'],
+  'Invisible products only': ['var(--yellow-bg)', 'var(--text)'],
+  'No products': ['var(--red-bg)', 'var(--red)'],
+};
+function StatusPill({ status }) {
+  const on = status === 'Active';
+  return (
+    <span style={{ fontSize: 10.5, fontWeight: 700, padding: '1px 7px', borderRadius: 10,
+                   background: on ? 'var(--green-bg)' : 'var(--surface2)', color: on ? 'var(--green)' : 'var(--text2)' }}>
+      {status || '—'}
+    </span>
+  );
+}
 
 /* ── formatting ─────────────────────────────────────────────────────────── */
 const num = (v) => (Number(v) || 0).toLocaleString('en-IN');
@@ -358,6 +378,12 @@ export default function BatchesPage() {
         'Created on': b.created, 'Start date': b.start, 'End date': b.end,
         'First sale': b.firstSale, 'Last sale': b.lastSale,
       };
+      if (data.products?.available) {
+        r['Products attached'] = b.pl;
+        r['Active products'] = b.pa || 0;
+        r['Invisible products'] = b.pi || 0;
+        r['Last product linking'] = b.ll || '';
+      }
       OFFERING_ORDER.forEach(o => {
         const [en, co] = b.o[o] || [0, 0];
         r[`${offLabel(o)} enrollments`] = en;
@@ -376,9 +402,26 @@ export default function BatchesPage() {
       o['Total enrollments'] = r.enrollments; o['Total collection (Rs)'] = Math.round(r.collection);
       return o;
     });
+    // One row per batch x attached product; a batch with nothing attached
+    // still gets a row, so "no products" is visible in the sheet too.
+    const links = data.products?.links || {}, catalog = data.products?.catalog || [];
+    const seen = new Set();
+    const prodRows = [];
+    if (data.products?.available) {
+      (data.batches || []).forEach(b => {
+        if (seen.has(b.batchId)) return;
+        seen.add(b.batchId);
+        const base = { 'Batch ID': b.batchId, 'Batch': b.batch, 'Exam': b.exam, 'Batch status': b.status, 'Products attached': b.pl };
+        const list = links[b.batchId] || [];
+        if (!list.length) { prodRows.push({ ...base, 'Segment': '', 'Package type': '', 'Link status': '', 'Product': '', 'Product variant ID': '', 'Selling price (Rs)': '' }); return; }
+        list.forEach(([seg, type, st, ix, sp]) => prodRows.push({ ...base, 'Segment': segLabel(seg), 'Package type': type,
+          'Link status': st, 'Product': catalog[ix]?.[0] || '', 'Product variant ID': catalog[ix]?.[1] || '', 'Selling price (Rs)': sp ?? '' }));
+      });
+    }
     downloadWorkbook({
-      Batches: rows, Daily: daily, Exam: brk(by.exam), 'Finance category': brk(by.finCat),
+      Batches: rows, 'Batch products': prodRows, Daily: daily, Exam: brk(by.exam), 'Finance category': brk(by.finCat),
       Offering: brk(by.offering), 'Batch type': brk(by.batchType), Mode: brk(by.mode), Language: brk(by.language),
+      'Products attached': brk(by.productLink),
     }, `batches_${meta.dateFrom}_to_${meta.dateTo}`);
   };
 
@@ -528,6 +571,9 @@ export default function BatchesPage() {
         </Card>
       </div>
 
+      {/* ── Products attached to batches ── */}
+      <ProductsSection data={data} total={k.collection} picked={filters.productLinks} onPick={togglePick('productLinks')}/>
+
       {/* ── Exam x Month ── */}
       <Card title="Exam × month" subtitle="Darker = higher · click an exam to filter" height="auto"
         right={<Seg value={matrixMetric} onChange={setMatrixMetric} items={[['collection', 'Collection'], ['enrollments', 'Enrollments']]}/>}>
@@ -561,14 +607,176 @@ export default function BatchesPage() {
       </Card>
 
       {/* ── Batch table ── */}
-      <BatchTable batches={data.batches || []} total={k.collection} onExport={exportBatches}/>
+      <BatchTable batches={data.batches || []} total={k.collection} onExport={exportBatches} products={data.products}/>
 
       <div style={{ fontSize: 11, color: 'var(--text3)', lineHeight: 1.5, padding: '0 2px 8px' }}>
         <b>How these numbers are built:</b> enrollments are distinct orders and collection is the sum of
         <code> collection</code> in <code>gold_dbt_online_business</code>, by the date each order converted, from 1 Apr 2026.
         Batch type, status, mode, language and dates come from the batch master (<code>gold_batches_pw</code>).
         An empty business offering is shown as <i>Blank</i>. Today is left out by default because it is still filling in.
+        {' '}<b>Products attached</b> covers active batches only and joins on batch ID: add-ons (<code>gold_batch_addons</code>),
+        bought-together books (<code>gold_packages</code>) and Infinity Pro plan items (<code>gold_batch_plans</code>).
+        Links marked Inactive are left out by the source query, so a link is either <i>Active</i> or <i>Invisible</i>.
       </div>
+    </div>
+  );
+}
+
+/* ── Products attached to batches ───────────────────────────────────────────
+   Which batches have store products linked (and whether the link is Active or
+   Invisible), which have none, and which products are linked most. Everything
+   here follows the page filters, because it is built from the batches in view. */
+function ProductsSection({ data, total, picked, onPick }) {
+  const [q, setQ] = useState('');
+  const P = data.products;
+  const stats = useMemo(() => {
+    if (!P?.available) return null;
+    const links = P.links || {}, catalog = P.catalog || [];
+    // The batch table has one row per exam x category x batch; roll up to batch.
+    const per = new Map();
+    (data.batches || []).forEach(b => {
+      const r = per.get(b.batchId) || { enrollments: 0, collection: 0 };
+      r.enrollments += b.enrollments; r.collection += b.collection;
+      per.set(b.batchId, r);
+    });
+    const segs = new Map(), prods = new Map();
+    Object.entries(links).forEach(([bid, list]) => {
+      const m = per.get(bid);
+      if (!m) return;
+      const segSeen = new Set(), prodSeen = new Map();
+      list.forEach(([seg, , st, ix, sp]) => {
+        const s = segs.get(seg) || { name: seg, batches: 0, active: 0, invisible: 0, enrollments: 0, collection: 0 };
+        if (st === 'Active') s.active += 1; else s.invisible += 1;
+        if (!segSeen.has(seg)) { segSeen.add(seg); s.batches += 1; s.enrollments += m.enrollments; s.collection += m.collection; }
+        segs.set(seg, s);
+        const p = prods.get(ix) || { ix, name: catalog[ix]?.[0] || '', id: catalog[ix]?.[1] || '', segs: new Set(),
+                                     active: 0, invisible: 0, enrollments: 0, sp };
+        p.segs.add(seg);
+        // A product can sit on one batch through two segments: count the batch
+        // once, as Active if any of its links is.
+        const was = prodSeen.get(ix);
+        if (was === undefined) { prodSeen.set(ix, st === 'Active'); p.enrollments += m.enrollments; }
+        else if (!was && st === 'Active') prodSeen.set(ix, true);
+        prods.set(ix, p);
+      });
+      prodSeen.forEach((isActive, ix) => { const p = prods.get(ix); if (isActive) p.active += 1; else p.invisible += 1; });
+    });
+    return {
+      segs: [...segs.values()].sort((a, b) => b.batches - a.batches),
+      prods: [...prods.values()].sort((a, b) => (b.active + b.invisible) - (a.active + a.invisible)),
+      batchCount: per.size,
+    };
+  }, [data, P]);
+
+  if (!P) return null;                       // older snapshot without this block
+  if (!P.available) {
+    return (
+      <Card title="Products attached to batches" height="auto">
+        <div style={{ fontSize: 12, color: 'var(--text3)', padding: '6px 2px' }}>
+          Product linking could not be loaded from Trino on the last refresh, so it is shown as <b>Unknown</b> rather than guessed.
+          Enrollment and collection figures are not affected.
+        </div>
+      </Card>
+    );
+  }
+
+  const rows = data.by?.productLink || [];
+  const get = (n) => rows.find(r => r.name === n) || { batches: 0, enrollments: 0, collection: 0 };
+  const act = get('Active products'), inv = get('Invisible products only'), none = get('No products');
+  const ql = q.trim().toLowerCase();
+  const shown = (stats?.prods || []).filter(p => !ql || `${p.name} ${p.id}`.toLowerCase().includes(ql));
+  const Tile = ({ label, row, tone, name }) => {
+    const on = picked.includes(name);
+    return (
+      <button onClick={() => onPick(name)} title={on ? 'Click to remove this filter' : 'Click to filter the page to these batches'}
+        style={{ flex: '1 1 150px', textAlign: 'left', padding: '10px 12px', borderRadius: 'var(--r)', cursor: 'pointer',
+                 background: tone[0], border: `1px solid ${on ? 'var(--accent)' : 'var(--border)'}`, color: 'var(--text)' }}>
+        <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: '.06em', textTransform: 'uppercase', color: 'var(--text2)' }}>{label}</div>
+        <div style={{ fontSize: 22, fontWeight: 800, color: tone[1], lineHeight: 1.2 }}>{num(row.batches)}</div>
+        <div style={{ fontSize: 11, color: 'var(--text2)' }}>
+          batches · {pct(row.collection, total).toFixed(1)}% of collection · {num(row.enrollments)} enrollments
+        </div>
+      </button>
+    );
+  };
+  const exportProducts = () => downloadWorkbook({
+    Products: shown.map(p => ({ Product: p.name, 'Product variant ID': p.id, 'Attached as': [...p.segs].map(segLabel).join(', '),
+      'Selling price (Rs)': p.sp ?? '', 'Batches (active link)': p.active, 'Batches (invisible link)': p.invisible,
+      'Enrollments in those batches': p.enrollments })),
+    Segments: (stats?.segs || []).map(s => ({ Segment: segLabel(s.name), Batches: s.batches, 'Active links': s.active,
+      'Invisible links': s.invisible, 'Enrollments': s.enrollments, 'Collection (Rs)': Math.round(s.collection) })),
+  }, 'batch_products');
+
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 460px), 1fr))', gap: 14 }}>
+      <Card title="Products attached to batches" height="auto"
+        subtitle="Batches with enrollments in this view · click a tile or row to filter the page">
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+          <Tile label="With active products" row={act} tone={PLINK_TONE['Active products']} name="Active products"/>
+          <Tile label="Invisible products only" row={inv} tone={PLINK_TONE['Invisible products only']} name="Invisible products only"/>
+          <Tile label="No products attached" row={none} tone={PLINK_TONE['No products']} name="No products"/>
+        </div>
+        <BreakdownTable rows={rows} totalColl={total} nameLabel="Products attached" maxH={200} onPick={onPick} picked={picked}/>
+        <div style={{ fontSize: 11, fontWeight: 800, color: 'var(--text3)', letterSpacing: '.06em', textTransform: 'uppercase', margin: '12px 0 4px' }}>
+          How the products are attached
+        </div>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr>
+            <th style={{ ...th, textAlign: 'left' }}>Segment</th><th style={th}>Batches</th>
+            <th style={th}>Active links</th><th style={th}>Invisible links</th><th style={th}>Enrollments</th>
+          </tr></thead>
+          <tbody>
+            {(stats?.segs || []).map(s => (
+              <tr key={s.name}>
+                <td style={{ ...td, textAlign: 'left', fontWeight: 600 }}>{segLabel(s.name)}</td>
+                <td style={td}>{num(s.batches)}</td><td style={td}>{num(s.active)}</td>
+                <td style={td}>{num(s.invisible)}</td><td style={td}>{num(s.enrollments)}</td>
+              </tr>
+            ))}
+            {!(stats?.segs || []).length && <tr><td colSpan={5} style={{ ...td, textAlign: 'center', color: 'var(--text3)' }}>No products attached to the batches in view</td></tr>}
+          </tbody>
+        </table>
+        <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 8 }}>
+          Across all {num(P.activeBatches)} active batches in the master, {num(P.activeBatchesWithProducts)} have a product attached.
+          {P.refreshed ? ` Batch master last updated ${P.refreshed}.` : ''}
+        </div>
+      </Card>
+
+      <Card title="Most attached products" height="auto"
+        subtitle={`${num(shown.length)} products linked to the batches in view`}
+        right={<div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div style={{ ...ctlBox, padding: '5px 9px' }}>
+            <Search size={13} color="var(--text3)"/>
+            <input value={q} onChange={e => setQ(e.target.value)} placeholder="Find a product"
+              style={{ border: 'none', outline: 'none', background: 'transparent', fontSize: 12, color: 'var(--text)', width: 130 }}/>
+          </div>
+          <ExcelBtn onClick={exportProducts}/>
+        </div>}>
+        <div style={{ maxHeight: 470, overflow: 'auto' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead><tr>
+              <th style={{ ...th, textAlign: 'left' }}>Product</th><th style={{ ...th, textAlign: 'left' }}>Attached as</th>
+              <th style={th}>Price</th><th style={th} title="Batches where this product's link is Active">Active</th>
+              <th style={th} title="Batches where this product's link is Invisible">Invisible</th>
+              <th style={th} title="Enrollments in the batches this product is attached to">Enrollments</th>
+            </tr></thead>
+            <tbody>
+              {shown.slice(0, 200).map(p => (
+                <tr key={p.ix}>
+                  <td style={{ ...td, textAlign: 'left', fontWeight: 600, maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis' }} title={`${p.name}\n${p.id}`}>{p.name || p.id}</td>
+                  <td style={{ ...td, textAlign: 'left' }}>{[...p.segs].map(segLabel).join(', ')}</td>
+                  <td style={td}>{p.sp == null ? '—' : rupee(p.sp)}</td>
+                  <td style={{ ...td, fontWeight: 700 }}>{num(p.active)}</td>
+                  <td style={{ ...td, color: p.invisible ? 'var(--text)' : 'var(--text3)' }}>{p.invisible ? num(p.invisible) : '—'}</td>
+                  <td style={td}>{num(p.enrollments)}</td>
+                </tr>
+              ))}
+              {!shown.length && <tr><td colSpan={6} style={{ ...td, textAlign: 'center', color: 'var(--text3)' }}>No products for these filters</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        {shown.length > 200 && <div style={{ fontSize: 11, color: 'var(--text3)', marginTop: 6 }}>Showing the top 200 — search or use Excel for the full list.</div>}
+      </Card>
     </div>
   );
 }
@@ -603,12 +811,15 @@ function Centered({ title, sub, spinner, action }) {
 
 /* ── Batch-level table (the reference query's layout) ───────────────────── */
 const PAGE = 50;
-function BatchTable({ batches, total, onExport }) {
+function BatchTable({ batches, total, onExport, products }) {
   const [sort, setSort] = useState({ key: 'collection', dir: -1 });
   const [page, setPage] = useState(0);
   const [split, setSplit] = useState(true);
   const [q, setQ] = useState('');
-  useEffect(() => { setPage(0); }, [batches, sort, q]);
+  const [open, setOpen] = useState(null);      // row key whose product list is expanded
+  useEffect(() => { setPage(0); setOpen(null); }, [batches, sort, q]);
+  const hasProducts = !!products?.available;
+  const links = products?.links || {}, catalog = products?.catalog || [];
 
   const offCols = OFFERING_ORDER.filter(o => batches.some(b => b.o[o]));
   const rows = useMemo(() => {
@@ -617,6 +828,7 @@ function BatchTable({ batches, total, onExport }) {
     const val = (b) => {
       if (sort.key.startsWith('o:')) { const [o, i] = sort.key.slice(2).split('|'); return (b.o[o] || [0, 0])[Number(i)]; }
       if (sort.key === 'avg') return b.enrollments ? b.collection / b.enrollments : 0;
+      if (sort.key === 'products') return (b.pa || 0) * 1000 + (b.pi || 0);
       return b[sort.key];
     };
     return [...list].sort((a, b) => {
@@ -661,6 +873,7 @@ function BatchTable({ batches, total, onExport }) {
             <H k="language" left>Language</H>
             <H k="start" left>Start</H>
             <H k="end" left>End</H>
+            {hasProducts && <H k="products" title="Products attached to this batch · click a cell to list them">Products</H>}
             {split && offCols.map(o => (
               <React.Fragment key={o}>
                 <H k={`o:${o}|0`} title={`${offLabel(o)} enrollments`}>{offLabel(o)} enr.</H>
@@ -673,8 +886,13 @@ function BatchTable({ batches, total, onExport }) {
             <th style={th}>Share</th>
           </tr></thead>
           <tbody>
-            {shown.map((b, i) => (
-              <tr key={`${b.batchId}|${b.exam}|${b.finCat}|${i}`}>
+            {shown.map((b, i) => {
+              const rowKey = `${b.batchId}|${b.exam}|${b.finCat}|${i}`;
+              const list = links[b.batchId] || [];
+              const isOpen = open === rowKey;
+              return (
+              <React.Fragment key={rowKey}>
+              <tr>
                 <td style={{ ...td, textAlign: 'left', fontWeight: 600, maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis' }}
                     title={`${b.batch}\nID ${b.batchId}\nCreated ${b.created || '—'} · sales ${b.firstSale} → ${b.lastSale}`}>
                   {b.batch}
@@ -692,6 +910,23 @@ function BatchTable({ batches, total, onExport }) {
                 <td style={{ ...td, textAlign: 'left' }}>{b.language}</td>
                 <td style={{ ...td, textAlign: 'left' }}>{b.start || '—'}</td>
                 <td style={{ ...td, textAlign: 'left' }}>{b.end || '—'}</td>
+                {hasProducts && (
+                  <td style={td}>
+                    {list.length ? (
+                      <button onClick={() => setOpen(isOpen ? null : rowKey)} title="Show the products attached to this batch"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 700, padding: '2px 8px',
+                                 borderRadius: 10, cursor: 'pointer', border: '1px solid var(--border)',
+                                 background: b.pa ? 'var(--green-bg)' : 'var(--yellow-bg)', color: b.pa ? 'var(--green)' : 'var(--text)' }}>
+                        {b.pa ? `${b.pa} active` : ''}{b.pa && b.pi ? ' · ' : ''}{b.pi ? `${b.pi} invisible` : ''}
+                        <ChevronDown size={11} style={{ transform: isOpen ? 'rotate(180deg)' : 'none' }}/>
+                      </button>
+                    ) : (
+                      <span style={{ fontSize: 11, fontWeight: 700, color: b.pl === 'No products' ? 'var(--red)' : 'var(--text3)' }}>
+                        {b.pl === 'No products' ? 'None' : (b.pl || '—')}
+                      </span>
+                    )}
+                  </td>
+                )}
                 {split && offCols.map(o => {
                   const [en, co] = b.o[o] || [0, 0];
                   return (
@@ -706,7 +941,39 @@ function BatchTable({ batches, total, onExport }) {
                 <td style={td}>{rupee(b.enrollments ? b.collection / b.enrollments : 0)}</td>
                 <td style={td}>{pct(b.collection, total).toFixed(2)}%</td>
               </tr>
-            ))}
+              {isOpen && (
+                <tr>
+                  <td colSpan={40} style={{ padding: '10px 14px', background: 'var(--surface2)', borderBottom: '1px solid var(--border)' }}>
+                    <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 6, color: 'var(--text)' }}>
+                      {list.length} product{list.length === 1 ? '' : 's'} attached to {b.batch}
+                      <span style={{ fontWeight: 400, color: 'var(--text3)' }}>
+                        {b.ll ? ` · last linked ${b.ll}` : ''}{b.av ? ` · add-ons ${b.av === 'true' ? 'visible' : 'hidden'} on the batch` : ''}
+                      </span>
+                    </div>
+                    <table style={{ borderCollapse: 'collapse', minWidth: 560 }}>
+                      <thead><tr>
+                        {['Product', 'Attached as', 'Package type', 'Status'].map(h => (
+                          <th key={h} style={{ ...th, position: 'static', textAlign: 'left', background: 'transparent' }}>{h}</th>))}
+                        <th style={{ ...th, position: 'static', background: 'transparent' }}>Price</th>
+                      </tr></thead>
+                      <tbody>
+                        {list.map(([seg, type, st, ix, sp], j) => (
+                          <tr key={j}>
+                            <td style={{ ...td, textAlign: 'left', whiteSpace: 'normal', maxWidth: 520 }} title={catalog[ix]?.[1]}>{catalog[ix]?.[0] || catalog[ix]?.[1]}</td>
+                            <td style={{ ...td, textAlign: 'left' }}>{segLabel(seg)}</td>
+                            <td style={{ ...td, textAlign: 'left' }}>{type || '—'}</td>
+                            <td style={{ ...td, textAlign: 'left' }}><StatusPill status={st}/></td>
+                            <td style={td}>{sp == null ? '—' : rupee(sp)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>
+              )}
+              </React.Fragment>
+              );
+            })}
             {!shown.length && <tr><td colSpan={30} style={{ ...td, textAlign: 'center', color: 'var(--text3)' }}>No batches for these filters</td></tr>}
           </tbody>
         </table>
