@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Access gate. Shown when a browser has no valid access token.
@@ -83,7 +83,83 @@ const FIELDS = [
   { k: 'reason', label: 'Why do you need access?', ph: 'Please tell us what you will use it for', textarea: true },
 ];
 
-export default function AccessGate({ revoked }) {
+// ── Sign in with Google ─────────────────────────────────────────────────────
+//  Shown instead of the email / request-access forms once the server reports a
+//  Google client ID. Google proves who the person is; /gate/google checks the
+//  token and sets the httpOnly session cookie. Nothing is stored in the page.
+function GoogleSignIn({ clientId, domain, onLegacy }) {
+  const box = useRef(null);
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let dead = false;
+    async function onCredential(resp) {
+      setBusy(true); setMsg('');
+      try {
+        const res = await fetch('/gate/google', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ credential: resp.credential }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) { window.location.reload(); return; }
+        setMsg(data.error || 'Could not sign you in.');
+      } catch {
+        setMsg('Could not reach the server. Check your connection and try again.');
+      }
+      setBusy(false);
+    }
+    function draw() {
+      if (dead || !box.current || !window.google?.accounts?.id) return;
+      window.google.accounts.id.initialize({
+        client_id: clientId, callback: onCredential, hd: domain || undefined, ux_mode: 'popup',
+      });
+      window.google.accounts.id.renderButton(box.current,
+        { theme: 'filled_blue', size: 'large', text: 'signin_with', shape: 'pill', width: 300 });
+    }
+    if (window.google?.accounts?.id) { draw(); return () => { dead = true; }; }
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.onload = draw;
+    s.onerror = () => setMsg('Could not load Google sign-in. Check your network, then reload the page.');
+    document.head.appendChild(s);
+    return () => { dead = true; };
+  }, [clientId, domain]);
+
+  return (
+    <div style={S.wrap}>
+      <div style={S.card}>
+        <div style={S.brand}>PW</div>
+        <h1 style={S.h1}>Orders Intelligence Hub</h1>
+        <p style={S.sub}>Sign in with your {domain ? `@${domain} ` : ''}Google account to open the dashboard.</p>
+        {msg && <div style={S.err}>{msg}</div>}
+        <div style={{ display: 'grid', placeItems: 'center', minHeight: 44, opacity: busy ? .5 : 1 }}>
+          <div ref={box} />
+        </div>
+        {busy && <p style={S.hint}>Signing you in…</p>}
+        <p style={S.foot}>Use your work Google account. Personal Gmail accounts are not accepted.</p>
+        {onLegacy && (
+          <p style={S.hint}>
+            Google button not working? <button type="button" onClick={onLegacy} style={S.linkBtn}>Use the previous sign-in</button>.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default function AccessGate(props) {
+  const [legacy, setLegacy] = useState(false);
+  if (props.googleClientId && !legacy) {
+    return <GoogleSignIn clientId={props.googleClientId} domain={props.domain}
+                         onLegacy={props.googleOnly ? null : () => setLegacy(true)} />;
+  }
+  return <LegacyGate {...props} />;
+}
+
+function LegacyGate({ revoked }) {
   // Two modes on one screen: people who already have access should not have to
   // fill in a request form again after logging out.
   const [mode, setMode] = useState('signin');   // signin | request

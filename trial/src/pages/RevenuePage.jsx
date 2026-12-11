@@ -75,7 +75,7 @@ export default function RevenuePage({ data }) {
             <XAxis dataKey="date" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
             <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={90} tickFormatter={fmtCr}/>
             <Tooltip content={<TT/>}/>
-            <Area type="monotone" dataKey="revenue" name="Revenue" stroke="#059669" strokeWidth={2} fill="url(#revg)" dot={false}/>
+            <Area isAnimationActive={false} type="monotone" dataKey="revenue" name="Revenue" stroke="#059669" strokeWidth={2} fill="url(#revg)" dot={false}/>
           </AreaChart>
         </ResponsiveContainer>
       </Card>
@@ -89,8 +89,8 @@ export default function RevenuePage({ data }) {
               <YAxis yAxisId="l" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={30}/>
               <YAxis yAxisId="r" orientation="right" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} tickFormatter={v=>`${v.toFixed(0)}%`} width={35}/>
               <Tooltip content={<TT/>}/>
-              <Bar yAxisId="l" dataKey="orders" name="Orders" fill="#4f46e5" opacity={0.8} radius={[2,2,0,0]}/>
-              <Line yAxisId="r" type="monotone" dataKey="ordChg" name="DoD %" stroke="#d97706" strokeWidth={2} dot={false}/>
+              <Bar isAnimationActive={false} yAxisId="l" dataKey="orders" name="Orders" fill="#4f46e5" opacity={0.8} radius={[2,2,0,0]}/>
+              <Line isAnimationActive={false} yAxisId="r" type="monotone" dataKey="ordChg" name="DoD %" stroke="#d97706" strokeWidth={2} dot={false}/>
               <ReferenceLine yAxisId="r" y={0} stroke="var(--grid)"/>
             </ComposedChart>
           </ResponsiveContainer>
@@ -103,8 +103,8 @@ export default function RevenuePage({ data }) {
               <YAxis yAxisId="l" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={90} tickFormatter={fmtCr}/>
               <YAxis yAxisId="r" orientation="right" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} tickFormatter={v=>`${v.toFixed(0)}%`} width={35}/>
               <Tooltip content={<TT/>}/>
-              <Bar yAxisId="l" dataKey="revenue" name="Revenue" fill="#059669" opacity={0.8} radius={[2,2,0,0]}/>
-              <Line yAxisId="r" type="monotone" dataKey="revChg" name="DoD %" stroke="#dc2626" strokeWidth={2} dot={false}/>
+              <Bar isAnimationActive={false} yAxisId="l" dataKey="revenue" name="Revenue" fill="#059669" opacity={0.8} radius={[2,2,0,0]}/>
+              <Line isAnimationActive={false} yAxisId="r" type="monotone" dataKey="revChg" name="DoD %" stroke="#dc2626" strokeWidth={2} dot={false}/>
               <ReferenceLine yAxisId="r" y={0} stroke="var(--grid)"/>
             </ComposedChart>
           </ResponsiveContainer>
@@ -119,7 +119,7 @@ export default function RevenuePage({ data }) {
               <XAxis dataKey="date" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={90} tickFormatter={fmtCr}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="revenue" name="Revenue" fill="#4f46e5" radius={[4,4,0,0]}/>
+              <Bar isAnimationActive={false} dataKey="revenue" name="Revenue" fill="#4f46e5" radius={[4,4,0,0]}/>
             </BarChart>
           </ResponsiveContainer>
         </Card>
@@ -129,7 +129,7 @@ export default function RevenuePage({ data }) {
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} tickFormatter={fmtCr}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={90} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="revenue" name="Revenue" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="revenue" name="Revenue" radius={[0,3,3,0]}>
                 {byChan.map((_,i)=><Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>

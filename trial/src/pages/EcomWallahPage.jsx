@@ -99,6 +99,10 @@ export default function EcomWallahPage({ data }) {
         ))}
       </div>
 
+      {/* Security revalidation E-28: say plainly that the question leaves PW. */}
+      <div style={{ padding:'0 4px 6px', fontSize:11, lineHeight:1.4, color:'var(--text3)' }}>
+        Questions and the figures needed to answer them are processed by an external AI service (Groq). Do not type customer names, phone numbers or other personal data.
+      </div>
       {/* Input */}
       <div style={{ display:'flex', gap:10, padding:'4px 2px 2px' }}>
         <input

@@ -52,8 +52,21 @@ async function validSession(token, secret) {
   let body;
   try { body = b64urlToString(b64); } catch { return false; }
   if (!sameString(await sign(secret, body), String(sig))) return false;
-  const exp = Number(body.split('|')[1]);
-  return Number.isFinite(exp) && exp > Date.now();
+  const [email = '', expRaw, via = ''] = body.split('|');
+  const exp = Number(expRaw);
+  if (!(Number.isFinite(exp) && exp > Date.now())) return false;
+  // Once Google sign-in is on, only Google-issued sessions on the allowed
+  // domain count (mirrors sessionOk in api/_gate/store.js).
+  const googleOn = Boolean((process.env.GOOGLE_CLIENT_ID || '').trim());
+  if (googleOn && via !== 'g' && process.env.GATE_GOOGLE_ONLY !== '1') return true;   // transition: old sessions still count
+  if (googleOn) {
+    const domain = (process.env.GATE_ALLOWED_DOMAIN || 'pw.live').trim().toLowerCase();
+    const allow = (process.env.GATE_ALLOWED_EMAILS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    const e = email.toLowerCase();
+    if (via !== 'g' || !e.endsWith('@' + domain)) return false;
+    if (allow.length && !allow.includes(e)) return false;
+  }
+  return true;
 }
 
 export default async function middleware(request) {

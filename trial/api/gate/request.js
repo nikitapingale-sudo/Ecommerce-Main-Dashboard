@@ -7,6 +7,10 @@ import {
 } from '../_gate/store.js';
 
 export default async function handler(req, res) {
+  // Retired once Google sign-in is switched on (GOOGLE_CLIENT_ID set).
+  if ((process.env.GOOGLE_CLIENT_ID || '').trim() && process.env.GATE_GOOGLE_ONLY === '1') {
+    return res.status(410).json({ error: 'This sign-in method has been replaced by Sign in with Google.' });
+  }
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ error: 'Method not allowed' });

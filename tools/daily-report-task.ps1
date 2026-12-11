@@ -66,7 +66,11 @@ try {
     # ── 4. Deploy ────────────────────────────────────────────────────────────
     Say 'building and deploying to Vercel...' 'Cyan'
     & npm run build 2>&1 | Select-Object -Last 3 | Write-Host
-    & npx vercel deploy --prod --yes 2>&1 | Select-String -Pattern 'Production|READY' | Write-Host
+    # The installed CLI, never `npx vercel` (security revalidation E-12): npx
+    # fetches and runs whatever version the registry serves at that moment.
+    $vercel = Join-Path $env:APPDATA 'npm\vercel.cmd'
+    if (-not (Test-Path $vercel)) { Say 'vercel CLI is not installed (npm i -g vercel) - not deploying.' 'Red'; exit 1 }
+    & $vercel deploy --prod --yes 2>&1 | Select-String -Pattern 'Production|READY' | Write-Host
 } finally {
     Pop-Location
 }

@@ -25,7 +25,6 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repo    = Split-Path -Parent $PSScriptRoot
-$restart = Join-Path $PSScriptRoot 'restart-tunnel.ps1'
 $log     = Join-Path $env:TEMP 'pw-tunnel-watchdog.log'
 $state   = Join-Path $env:TEMP 'pw-tunnel-watchdog.state'
 # Probe the ngrok domain directly. The Vercel URL cannot be used any more: since
@@ -33,7 +32,23 @@ $state   = Join-Path $env:TEMP 'pw-tunnel-watchdog.state'
 # session, so the watchdog read every check as "dead" and bounced a healthy
 # tunnel up to 6 times a day - each bounce a burst of API 502s for viewers.
 # This is the same host Vercel's TUNNEL_URL points at (fixed ngrok domain).
-$publicUrl = 'https://scribe-unheard-ream.ngrok-free.dev/api/health'
+#
+# The hostname is NOT written in this file (security revalidation E-02: a public
+# tunnel hostname must not sit in the repository). It is read from the
+# PW_TUNNEL_URL environment variable, or from tools\tunnel-url.local.txt, which
+# is gitignored and holds just the base URL, e.g. https://<name>.ngrok-free.dev
+$tunnelBase = $env:PW_TUNNEL_URL
+$tunnelFile = Join-Path $PSScriptRoot 'tunnel-url.local.txt'
+if (-not $tunnelBase -and (Test-Path $tunnelFile)) {
+    $tunnelBase = (Get-Content $tunnelFile -TotalCount 1).Trim()
+}
+if (-not $tunnelBase) {
+    $line = '{0}  no tunnel URL configured (set PW_TUNNEL_URL or create tools\tunnel-url.local.txt) - cannot check.' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    Add-Content -Path $log -Value $line -Encoding utf8
+    Write-Host $line
+    exit 5
+}
+$publicUrl = $tunnelBase.TrimEnd('/') + '/api/health'
 $probeHeaders = @{ 'ngrok-skip-browser-warning' = 'true' }
 
 function Say($m) {

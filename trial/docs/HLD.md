@@ -6,7 +6,7 @@
 | **Owner** | Nikita Pingale (PMO / Ecom) |
 | **Audience** | IT / Security / DevOps (Secure Architecture Review) |
 | **Status** | Live (interim hosting); permanent backend hosting requested |
-| **Repo** | https://github.com/nikitapingale-sudo/Ecommerce-Main-Dashboard |
+| **Repo** | Shared separately by the dashboard owner |
 | **Frontend (live)** | https://pw-orders-live.vercel.app |
 | **Related docs** | `PRD.md`, `LLD.md`, `BACKEND-HOSTING.md`, `DEPLOY.md` |
 

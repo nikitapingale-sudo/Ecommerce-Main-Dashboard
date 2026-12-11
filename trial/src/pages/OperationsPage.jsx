@@ -54,7 +54,7 @@ export default function OperationsPage({ data }) {
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={100} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Orders" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="orders" name="Orders" radius={[0,3,3,0]}>
                 {byWH.map((_,i) => <Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>
@@ -67,7 +67,7 @@ export default function OperationsPage({ data }) {
               <XAxis dataKey="name" tick={{ fill:'var(--text3)', fontSize:11 }} tickLine={false} axisLine={false}/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={30}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Orders" radius={[3,3,0,0]}>
+              <Bar isAnimationActive={false} dataKey="orders" name="Orders" radius={[3,3,0,0]}>
                 {byOT.map((_,i) => <Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>
@@ -81,7 +81,7 @@ export default function OperationsPage({ data }) {
             <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
             <YAxis type="category" dataKey="shortName" tick={{ fill:'var(--text2)', fontSize:10 }} width={160} tickLine={false} axisLine={false}/>
             <Tooltip content={<TT/>}/>
-            <Bar dataKey="orders" name="Orders" radius={[0,3,3,0]}>
+            <Bar isAnimationActive={false} dataKey="orders" name="Orders" radius={[0,3,3,0]}>
               {courierChart.map((_,i) => <Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
             </Bar>
           </BarChart>

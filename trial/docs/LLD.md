@@ -4,7 +4,7 @@ Companion to `HLD.md`. Endpoint-, module-, and control-level detail for the Secu
 
 | | |
 |---|---|
-| **Repo** | https://github.com/nikitapingale-sudo/Ecommerce-Main-Dashboard |
+| **Repo** | Shared separately by the dashboard owner |
 | **Frontend** | Vercel — `https://pw-orders-live.vercel.app` |
 | **Backend** | Python `http.server` (`trial/scripts/api.py`) |
 | **Data** | Trino `cdp` catalog (read-only) |

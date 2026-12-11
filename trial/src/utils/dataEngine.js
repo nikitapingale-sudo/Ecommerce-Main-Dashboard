@@ -8,10 +8,13 @@
 //  what the old row-based metrics()/groupArr()/groupByDate() produced.
 // ─────────────────────────────────────────────────────────────────────────────
 
-export const DATA_SOURCE = import.meta.env.VITE_DATA_SOURCE || 'static';
+// Production defaults live here, not in .env.production: that file is no longer
+// uploaded with a deploy (.vercelignore, security revalidation E-17).
+export const DATA_SOURCE = import.meta.env.VITE_DATA_SOURCE || (import.meta.env.PROD ? 'api' : 'static');
 // Strip a stray BOM/whitespace: a UTF-8 BOM (U+FEFF) once leaked into the
 // Vercel env var, prefixing the base so URLs became relative → 404 → HTML.
-let __base = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
+let __base = import.meta.env.VITE_API_BASE_URL
+  || (import.meta.env.PROD ? "/data/live/v1" : "http://localhost:8000/api/v1");
 if (__base.charCodeAt(0) === 0xFEFF) __base = __base.slice(1);  // strip stray UTF-8 BOM
 const API_BASE = __base.trim();
 
@@ -169,15 +172,68 @@ function isDefaultFilters(filters) {
 // web filters that block the dynamic /api proxy. Returns the parsed JSON, or
 // null if unavailable / intercepted (e.g. an HTML block page with status 200).
 async function tryStaticSnapshot(path) {
+  // Kept for a few minutes: Reset, clearing a drill-down and every page switch
+  // on the default view used to download and re-parse the same 2 MB file.
+  const hit = memoGet(path, SNAPSHOT_TTL_MS);
+  if (hit) return hit;
   try {
     const r = await fetch(path, { cache: 'no-cache' });
     if (!r.ok) return null;
     const text = await r.text();
     if (text.trimStart().startsWith('<')) return null; // HTML block page, not JSON
-    return JSON.parse(text);
+    return memoPut(path, JSON.parse(text));
   } catch {
     return null;
   }
+}
+
+// ─── In-memory response cache (this tab only) ────────────────────────────────
+//  Going back to a filter you looked at a moment ago — unticking a channel,
+//  toggling a drill-down off, flipping between two months — repeated the whole
+//  trip (Vercel -> tunnel -> laptop) every time. Answers are remembered briefly
+//  instead, so a repeat paints at once. Short-lived on purpose: the data behind
+//  a filter only changes when the dataset reloads (every few hours).
+//  Only GOOD live answers are stored; an offline/stale fallback never is, so a
+//  recovered backend is picked up on the very next request.
+const SNAPSHOT_TTL_MS = 5 * 60 * 1000;
+const LIVE_TTL_MS = 5 * 60 * 1000;
+const MEMO_MAX = 40;
+const _memo = new Map();              // key -> { at, value }   (insertion order = age)
+const _inflight = new Map();          // key -> Promise         (identical requests share one)
+
+function memoGet(key, ttl) {
+  const e = _memo.get(key);
+  if (!e) return null;
+  if (Date.now() - e.at > ttl) { _memo.delete(key); return null; }
+  _memo.delete(key); _memo.set(key, e);          // most recently used goes last
+  return e.value;
+}
+function memoPut(key, value) {
+  _memo.delete(key);
+  _memo.set(key, { at: Date.now(), value });
+  while (_memo.size > MEMO_MAX) _memo.delete(_memo.keys().next().value);
+  return value;
+}
+// One trip per distinct request: a second caller asking for the same thing
+// while the first is still in the air waits for that answer.
+function shared(key, run) {
+  const pending = _inflight.get(key);
+  if (pending) return pending;
+  const p = run().finally(() => _inflight.delete(key));
+  _inflight.set(key, p);
+  return p;
+}
+// Empty filter values filter nothing and tick order changes nothing, so
+// neither is sent: the same question always produces the same URL (and the
+// same server cache entry, see _summary_key in api.py).
+function tidyFilters(filters) {
+  const out = {};
+  for (const k of Object.keys(filters || {}).sort()) {
+    const v = filters[k];
+    if (v == null || v === '' || (Array.isArray(v) && v.length === 0)) continue;
+    out[k] = Array.isArray(v) ? [...v].sort() : v;
+  }
+  return out;
 }
 
 // ─── Offline filter bundles ──────────────────────────────────────────────────
@@ -286,9 +342,16 @@ export async function fetchSummary(filters = {}, parts, dims, grans) {
   // filter that was asked for — `_stale` carries that fact to the UI, which
   // must surface it. Silently showing unfiltered numbers under a filter the
   // user selected would be worse than the error it replaces.
+  const url = apiUrl('/summary', { filters: tidyFilters(filters), parts, dims, grans });
+  const cached = memoGet(url, LIVE_TTL_MS);
+  if (cached) return cached;
+  return shared(url, () => fetchSummaryLive(url, filters));
+}
+
+async function fetchSummaryLive(url, filters) {
   let res, netErr = null;
   try {
-    res = await apiFetchRetry(apiUrl('/summary', { filters, parts, dims, grans }));
+    res = await apiFetchRetry(url);
   } catch (err) {
     netErr = err;                       // backend unreachable (DNS/refused/CORS)
   }
@@ -311,7 +374,7 @@ export async function fetchSummary(filters = {}, parts, dims, grans) {
     }
     throw new Error(why);
   }
-  return res.json();
+  return memoPut(url, await res.json());
 }
 
 // ─── Chatbot (EcomWallah → Groq LLM, proxied by the backend) ─────────────────
@@ -412,9 +475,16 @@ export async function fetchComponents(filters = {}) {
   }
   // Same fallback ladder as fetchSummary: live API, then a pre-built copy of
   // THIS filter, then the unfiltered snapshot — never a dead page.
+  const url = apiUrl('/components', { filters: tidyFilters(filters) });
+  const cached = memoGet(url, LIVE_TTL_MS);
+  if (cached) return cached;
+  return shared(url, () => fetchComponentsLive(url, filters));
+}
+
+async function fetchComponentsLive(url, filters) {
   let res, netErr = null;
   try {
-    res = await apiFetchRetry(apiUrl('/components', { filters }));
+    res = await apiFetchRetry(url);
   } catch (err) {
     netErr = err;
   }
@@ -430,7 +500,7 @@ export async function fetchComponents(filters = {}) {
     if (snap) return { ...snap, _stale: { why, applied: false } };
     throw new Error(why);
   }
-  return res.json();
+  return memoPut(url, await res.json());
 }
 
 // Batches Info: online batches — enrollments & collection. Its own endpoint and

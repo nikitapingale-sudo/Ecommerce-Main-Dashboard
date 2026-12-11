@@ -17,7 +17,7 @@ I've built an internal **Orders Intelligence dashboard** for leadership visibili
 3. Send me back that **HTTPS URL**.
 
 **Everything is documented step-by-step here:**
-- Repo: https://github.com/nikitapingale-sudo/Ecommerce-Main-Dashboard
+- Repo: <shared separately by the dashboard owner>
 - Runbook (exact commands, env vars, HTTPS options): **`trial/BACKEND-HOSTING.md`**
 
 Credentials (Trino, etc.) are passed as environment variables at runtime — nothing sensitive is stored in the repo.

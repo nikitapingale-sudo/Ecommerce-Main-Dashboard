@@ -46,7 +46,7 @@ export default function PendencyPage({ data }) {
               <XAxis dataKey="name" tick={{ fill:'var(--text3)', fontSize:11 }} tickLine={false} axisLine={false}/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={30}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="count" name="Orders" radius={[3,3,0,0]}>
+              <Bar isAnimationActive={false} dataKey="count" name="Orders" radius={[3,3,0,0]}>
                 {agingBuckets.map((_,i)=><Cell key={i} fill={['var(--green)','var(--blue)','var(--yellow)','var(--orange)','var(--red)'][i]}/>)}
               </Bar>
             </BarChart>
@@ -68,7 +68,7 @@ export default function PendencyPage({ data }) {
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={80} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Pending Orders" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="orders" name="Pending Orders" radius={[0,3,3,0]}>
                 {byChannel.map((_,i)=><Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>
@@ -80,7 +80,7 @@ export default function PendencyPage({ data }) {
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={100} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Pending Orders" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="orders" name="Pending Orders" radius={[0,3,3,0]}>
                 {byCat.slice(0,8).map((_,i)=><Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>

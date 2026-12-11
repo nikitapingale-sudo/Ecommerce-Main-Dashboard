@@ -8,7 +8,12 @@ logs/
 *.zip
 *.log
 __pycache__/
-.env.development
+# Security revalidation E-17: NO env file goes up with a deploy. .env.production
+# also holds DB_* values the browser build never needs. The two public values
+# the build did read from it now have production defaults in dataEngine.js.
+.env
+.env.*
+!.env.example
 
 # DuckDB fastpath artifacts (scripts/fastpath.py). 44 MB of Parquet the browser
 # never requests — it was being uploaded to the CDN on every deploy, tripling

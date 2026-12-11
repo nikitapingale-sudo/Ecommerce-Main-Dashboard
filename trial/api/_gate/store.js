@@ -86,10 +86,42 @@ export function verify(payload, sig) {
 //  Signed with GATE_SECRET and carried in an httpOnly cookie (security review
 //  F-23), so page scripts can never read it. It is also the credential the data
 //  proxy (api/tunnel.js) checks before forwarding to the backend (F-01).
-export function mintSession(email, days = 30) {
+export function mintSession(email, days = 30, via = '') {
   const exp = Date.now() + days * 86400000;
-  const body = `${email}|${exp}`;
+  // A third field records HOW the session was obtained ('g' = Google sign-in).
+  // Old two-field sessions still parse; they are just not accepted once Google
+  // sign-in is switched on (see sessionOk).
+  const body = via ? `${email}|${exp}|${via}` : `${email}|${exp}`;
   return `${Buffer.from(body).toString('base64url')}.${sign(body)}`;
+}
+
+// ── Google sign-in ──────────────────────────────────────────────────────────
+//  Switched on by setting GOOGLE_CLIENT_ID in Vercel. While it is unset the
+//  old request/approve gate keeps working, so nobody is locked out mid-switch.
+//    GATE_ALLOWED_DOMAIN  accounts must be on this domain (default pw.live)
+//    GATE_ALLOWED_EMAILS  optional comma-separated list; when set, ONLY these
+//                         addresses get in (still must be on the domain)
+export const GOOGLE_CLIENT_ID = (process.env.GOOGLE_CLIENT_ID || '').trim();
+export const googleMode = () => Boolean(GOOGLE_CLIENT_ID);
+// Transition: with only GOOGLE_CLIENT_ID set, Google sign-in is offered AND the old
+// gate still works, so a mis-set client ID cannot lock the team out. Setting
+// GATE_GOOGLE_ONLY=1 retires the old gate: only Google-issued sessions count.
+export const googleOnly = () => googleMode() && process.env.GATE_GOOGLE_ONLY === '1';
+export const ALLOWED_DOMAIN = (process.env.GATE_ALLOWED_DOMAIN || 'pw.live').trim().toLowerCase();
+const ALLOWED_EMAILS = (process.env.GATE_ALLOWED_EMAILS || '')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+
+export function emailAllowed(email) {
+  const e = String(email || '').trim().toLowerCase();
+  if (!e.endsWith('@' + ALLOWED_DOMAIN)) return false;
+  return ALLOWED_EMAILS.length === 0 || ALLOWED_EMAILS.includes(e);
+}
+
+/** Is this (already signature-checked) session good under the current mode? */
+export function sessionOk(sess) {
+  if (!sess) return false;
+  if (sess.via === 'g') return emailAllowed(sess.email);
+  return !googleOnly();
 }
 
 export const SESSION_COOKIE = 'pw_session';
@@ -122,9 +154,9 @@ export function readSession(token) {
   let body;
   try { body = Buffer.from(b64, 'base64url').toString('utf8'); } catch { return null; }
   if (!verify(body, sig)) return null;
-  const [email, exp] = body.split('|');
+  const [email, exp, via = ''] = body.split('|');
   if (!email || !exp || Number(exp) < Date.now()) return null;
-  return { email, exp: Number(exp) };
+  return { email, exp: Number(exp), via };
 }
 
 // ── Outbound mail ───────────────────────────────────────────────────────────

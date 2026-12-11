@@ -581,18 +581,18 @@ export default function TargetsPage({ data, filters }) {
                      width={44} tickFormatter={v => `${v}`}/>
               <Tooltip content={<TT/>} cursor={{ fill: 'var(--surface2)', opacity: .5 }}/>
               <Legend wrapperStyle={{ fontSize: 11 }}/>
-              <Bar dataKey="target" name="Target" fill="var(--text3)" radius={[4,4,0,0]} maxBarSize={26}/>
+              <Bar isAnimationActive={false} dataKey="target" name="Target" fill="var(--text3)" radius={[4,4,0,0]} maxBarSize={26}/>
               {/* Achieved is one bar split by channel, so its height still reads
                   against the target beside it. 2px surface gaps between the
                   segments keep the boundaries legible; only the top segment is
                   rounded so the stack still sits flat on the baseline. */}
-              <Bar dataKey="store" name="PW_Store" stackId="a" fill={CH.store} maxBarSize={26}
+              <Bar isAnimationActive={false} dataKey="store" name="PW_Store" stackId="a" fill={CH.store} maxBarSize={26}
                    stroke="var(--surface)" strokeWidth={2}/>
-              <Bar dataKey="b2b"   name="B2B"      stackId="a" fill={CH.b2b}   maxBarSize={26}
+              <Bar isAnimationActive={false} dataKey="b2b"   name="B2B"      stackId="a" fill={CH.b2b}   maxBarSize={26}
                    stroke="var(--surface)" strokeWidth={2}/>
-              <Bar dataKey="shopify" name="Shopify" stackId="a" fill={CH.shopify} maxBarSize={26}
+              <Bar isAnimationActive={false} dataKey="shopify" name="Shopify" stackId="a" fill={CH.shopify} maxBarSize={26}
                    stroke="var(--surface)" strokeWidth={2}/>
-              <Bar dataKey="tp"    name="3P"       stackId="a" fill={CH.tp}    maxBarSize={26}
+              <Bar isAnimationActive={false} dataKey="tp"    name="3P"       stackId="a" fill={CH.tp}    maxBarSize={26}
                    radius={[4,4,0,0]} stroke="var(--surface)" strokeWidth={2}/>
             </BarChart>
           </ResponsiveContainer>

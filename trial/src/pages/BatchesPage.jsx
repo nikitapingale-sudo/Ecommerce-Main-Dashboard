@@ -418,8 +418,18 @@ export default function BatchesPage() {
           'Link status': st, 'Product': catalog[ix]?.[0] || '', 'Product variant ID': catalog[ix]?.[1] || '', 'Selling price (Rs)': sp ?? '' }));
       });
     }
+    // SKUs per finance category in view, with sales and stock.
+    const skuRows = [];
+    if (data.skus?.available) {
+      [...new Set((data.batches || []).map(b => b.finCat))].forEach(fc => {
+        (data.skus.finCats?.[fc] || []).forEach(cat => (data.skus.cats?.[cat] || []).forEach(s => skuRows.push({
+          'Finance exam category': fc, 'Mapping sheet category': cat, 'Publication marker': s[3], 'SKU': s[0],
+          'SKU code': s[1], 'Product variant ID': s[2], 'Qty sold': s[4], 'Revenue (Rs)': Math.round(s[5]),
+          'Inventory available': s[6] ?? '' })));
+      });
+    }
     downloadWorkbook({
-      Batches: rows, 'Batch products': prodRows, Daily: daily, Exam: brk(by.exam), 'Finance category': brk(by.finCat),
+      Batches: rows, 'Category SKUs': skuRows, 'Batch products': prodRows, Daily: daily, Exam: brk(by.exam), 'Finance category': brk(by.finCat),
       Offering: brk(by.offering), 'Batch type': brk(by.batchType), Mode: brk(by.mode), Language: brk(by.language),
       'Products attached': brk(by.productLink),
     }, `batches_${meta.dateFrom}_to_${meta.dateTo}`);
@@ -527,7 +537,7 @@ export default function BatchesPage() {
               tickFormatter={v => metric === 'collection' ? money(v) : num(v)}/>
             <Tooltip content={<ChartTip metric={metric}/>} cursor={{ fill: 'var(--surface2)' }}/>
             <Legend formatter={v => <span style={{ fontSize: 11, color: 'var(--text2)' }}>{offLabel(v)}</span>} iconType="square" iconSize={9}/>
-            {presentOfferings.map(o => <Bar key={o} dataKey={o} stackId="a" fill={OFFERING_COLOR[o]} maxBarSize={42}/>)}
+            {presentOfferings.map(o => <Bar isAnimationActive={false} key={o} dataKey={o} stackId="a" fill={OFFERING_COLOR[o]} maxBarSize={42}/>)}
           </BarChart>
         </ResponsiveContainer>
       </Card>
@@ -607,7 +617,7 @@ export default function BatchesPage() {
       </Card>
 
       {/* ── Batch table ── */}
-      <BatchTable batches={data.batches || []} total={k.collection} onExport={exportBatches} products={data.products}/>
+      <BatchTable batches={data.batches || []} total={k.collection} onExport={exportBatches} products={data.products} skus={data.skus}/>
 
       <div style={{ fontSize: 11, color: 'var(--text3)', lineHeight: 1.5, padding: '0 2px 8px' }}>
         <b>How these numbers are built:</b> enrollments are distinct orders and collection is the sum of
@@ -617,6 +627,9 @@ export default function BatchesPage() {
         {' '}<b>Products attached</b> covers active batches only and joins on batch ID: add-ons (<code>gold_batch_addons</code>),
         bought-together books (<code>gold_packages</code>) and Infinity Pro plan items (<code>gold_batch_plans</code>).
         Links marked Inactive are left out by the source query, so a link is either <i>Active</i> or <i>Invisible</i>.
+        {' '}The <b>SKU</b> column lists the SKUs mapped to the batch's finance category in the Publication Marker Mapping sheet,
+        so every batch of one category shows the same list. Qty sold and revenue are component-level sales by order date for the
+        dates selected above (cancelled, refunded and returned lines left out); inventory is Total Physical Stock from the Component Inventory sheet.
       </div>
     </div>
   );
@@ -811,13 +824,107 @@ function Centered({ title, sub, spinner, action }) {
 
 /* ── Batch-level table (the reference query's layout) ───────────────────── */
 const PAGE = 50;
-function BatchTable({ batches, total, onExport, products }) {
+/* SKUs mapped to a finance exam category (scripts/batch_skus.py). A row is
+   [name, skuCode, variantId, publicationMarker, qtySold, revenue, stock];
+   stock is null when the SKU is not on the inventory sheet. */
+function skusForFinCat(skus, finCat) {
+  if (!skus?.available) return [];
+  const out = [];
+  (skus.finCats?.[finCat] || []).forEach(c => (skus.cats?.[c] || []).forEach(r => out.push(r)));
+  return out.sort((a, b) => b[5] - a[5]);
+}
+
+function SkuPanel({ b, skus }) {
+  const [q, setQ] = useState('');
+  const [sort, setSort] = useState({ i: 5, dir: -1 });
+  const all = useMemo(() => skusForFinCat(skus, b.finCat), [skus, b.finCat]);
+  const ql = q.trim().toLowerCase();
+  const rows = useMemo(() => {
+    const list = ql ? all.filter(r => `${r[0]} ${r[1]} ${r[2]} ${r[3]}`.toLowerCase().includes(ql)) : all;
+    return [...list].sort((x, y) => {
+      const a = x[sort.i], c = y[sort.i];
+      if (typeof a === 'string' || typeof c === 'string') return String(a || '').localeCompare(String(c || '')) * sort.dir;
+      return ((a ?? -1) - (c ?? -1)) * sort.dir;
+    });
+  }, [all, ql, sort]);
+  const tot = rows.reduce((s, r) => ({ q: s.q + r[4], r: s.r + r[5], st: s.st + (r[6] || 0) }), { q: 0, r: 0, st: 0 });
+  const sold = rows.filter(r => r[4] > 0).length;
+  const Hd = ({ i, children, left }) => (
+    <th onClick={() => setSort(s => ({ i, dir: s.i === i ? -s.dir : (left ? 1 : -1) }))}
+        style={{ ...th, position: 'sticky', top: 0, textAlign: left ? 'left' : 'right', cursor: 'pointer',
+                 color: sort.i === i ? 'var(--accent)' : 'var(--text2)' }}>{children}</th>
+  );
+  return (
+    <div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 6 }}>
+        <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text)' }}>
+          {num(all.length)} SKUs mapped to {b.finCat}
+          <span style={{ fontWeight: 400, color: 'var(--text3)' }}>
+            {' '}· {(skus.finCats?.[b.finCat] || []).join(', ')} in the mapping sheet · {num(sold)} sold
+            {' '}· sales by order date {skus.dateFrom} → {skus.dateTo}, component level
+          </span>
+        </div>
+        <div style={{ flex: 1 }}/>
+        <div style={{ ...ctlBox, padding: '4px 8px' }}>
+          <Search size={13} color="var(--text3)"/>
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Find a SKU"
+            style={{ border: 'none', outline: 'none', background: 'transparent', fontSize: 12, color: 'var(--text)', width: 140 }}/>
+        </div>
+      </div>
+      <div style={{ maxHeight: 340, overflow: 'auto', border: '1px solid var(--border)', borderRadius: 8, background: 'var(--surface)' }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+          <thead><tr>
+            <Hd i={0} left>SKU</Hd><Hd i={3} left>Publication marker</Hd>
+            <Hd i={4}>Qty sold</Hd><Hd i={5}>Revenue</Hd><Hd i={6}>Inventory available</Hd>
+          </tr></thead>
+          <tbody>
+            {rows.map(r => (
+              <tr key={r[2]}>
+                <td style={{ ...td, textAlign: 'left', whiteSpace: 'normal', maxWidth: 520 }} title={r[2]}>
+                  <span style={{ fontWeight: 600 }}>{r[0] || r[2]}</span>
+                  <div style={{ fontSize: 10, color: 'var(--text3)' }}>{r[1] || r[2]}</div>
+                </td>
+                <td style={{ ...td, textAlign: 'left' }}>{r[3] || '—'}</td>
+                <td style={{ ...td, color: r[4] ? 'var(--text)' : 'var(--text3)' }}>{r[4] ? num(Math.round(r[4])) : '—'}</td>
+                <td style={{ ...td, fontWeight: 700, color: r[5] ? 'var(--text)' : 'var(--text3)' }} title={rupee(r[5])}>{r[5] ? money(r[5]) : '—'}</td>
+                <td style={{ ...td, color: r[6] == null ? 'var(--text3)' : r[6] > 0 ? 'var(--text)' : 'var(--red)', fontWeight: r[6] === 0 ? 700 : 400 }}
+                    title={r[6] == null ? 'Not on the inventory sheet' : undefined}>
+                  {r[6] == null ? '—' : num(Math.round(r[6]))}
+                </td>
+              </tr>
+            ))}
+            {!rows.length && <tr><td colSpan={5} style={{ ...td, textAlign: 'center', color: 'var(--text3)' }}>No SKUs match</td></tr>}
+          </tbody>
+          {rows.length > 0 && (
+            <tfoot><tr>
+              <td style={{ ...td, textAlign: 'left', fontWeight: 800, position: 'sticky', bottom: 0, background: 'var(--surface2)' }} colSpan={2}>Total · {num(rows.length)} SKUs</td>
+              <td style={{ ...td, fontWeight: 800, position: 'sticky', bottom: 0, background: 'var(--surface2)' }}>{num(Math.round(tot.q))}</td>
+              <td style={{ ...td, fontWeight: 800, position: 'sticky', bottom: 0, background: 'var(--surface2)' }} title={rupee(tot.r)}>{money(tot.r)}</td>
+              <td style={{ ...td, fontWeight: 800, position: 'sticky', bottom: 0, background: 'var(--surface2)' }}>{num(Math.round(tot.st))}</td>
+            </tr></tfoot>
+          )}
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function BatchTable({ batches, total, onExport, products, skus }) {
+  const [openSku, setOpenSku] = useState(null);   // row key whose SKU list is expanded
+  const hasSkus = !!skus?.available;
+  const skuCount = useMemo(() => {
+    const m = {};
+    if (hasSkus) Object.entries(skus.finCats || {}).forEach(([fc, cats]) => {
+      m[fc] = cats.reduce((s, c) => s + (skus.cats?.[c]?.length || 0), 0);
+    });
+    return m;
+  }, [skus, hasSkus]);
   const [sort, setSort] = useState({ key: 'collection', dir: -1 });
   const [page, setPage] = useState(0);
   const [split, setSplit] = useState(true);
   const [q, setQ] = useState('');
   const [open, setOpen] = useState(null);      // row key whose product list is expanded
-  useEffect(() => { setPage(0); setOpen(null); }, [batches, sort, q]);
+  useEffect(() => { setPage(0); setOpen(null); setOpenSku(null); }, [batches, sort, q]);
   const hasProducts = !!products?.available;
   const links = products?.links || {}, catalog = products?.catalog || [];
 
@@ -829,6 +936,7 @@ function BatchTable({ batches, total, onExport, products }) {
       if (sort.key.startsWith('o:')) { const [o, i] = sort.key.slice(2).split('|'); return (b.o[o] || [0, 0])[Number(i)]; }
       if (sort.key === 'avg') return b.enrollments ? b.collection / b.enrollments : 0;
       if (sort.key === 'products') return (b.pa || 0) * 1000 + (b.pi || 0);
+      if (sort.key === 'skus') return skuCount[b.finCat] || 0;
       return b[sort.key];
     };
     return [...list].sort((a, b) => {
@@ -836,7 +944,7 @@ function BatchTable({ batches, total, onExport, products }) {
       if (typeof x === 'number' || typeof y === 'number') return ((x || 0) - (y || 0)) * sort.dir;
       return String(x || '').localeCompare(String(y || '')) * sort.dir;
     });
-  }, [batches, sort, q]);
+  }, [batches, sort, q, skuCount]);
   const pages = Math.max(1, Math.ceil(rows.length / PAGE));
   const shown = rows.slice(page * PAGE, page * PAGE + PAGE);
 
@@ -865,14 +973,7 @@ function BatchTable({ batches, total, onExport, products }) {
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead><tr>
             <H k="batch" left>Batch</H>
-            <H k="exam" left>Exam</H>
-            <H k="finCat" left>Finance category</H>
-            <H k="batchType" left>Type</H>
-            <H k="mode" left>Mode</H>
-            <H k="status" left>Status</H>
-            <H k="language" left>Language</H>
-            <H k="start" left>Start</H>
-            <H k="end" left>End</H>
+            {hasSkus && <H k="skus" title="SKUs mapped to this batch's finance category · click a cell to list them with qty sold, revenue and inventory">SKU</H>}
             {hasProducts && <H k="products" title="Products attached to this batch · click a cell to list them">Products</H>}
             {split && offCols.map(o => (
               <React.Fragment key={o}>
@@ -884,6 +985,14 @@ function BatchTable({ batches, total, onExport, products }) {
             <H k="collection">Collection</H>
             <H k="avg">Avg ticket</H>
             <th style={th}>Share</th>
+            <H k="exam" left>Exam</H>
+            <H k="finCat" left>Finance category</H>
+            <H k="batchType" left>Type</H>
+            <H k="mode" left>Mode</H>
+            <H k="status" left>Status</H>
+            <H k="language" left>Language</H>
+            <H k="start" left>Start</H>
+            <H k="end" left>End</H>
           </tr></thead>
           <tbody>
             {shown.map((b, i) => {
@@ -898,18 +1007,23 @@ function BatchTable({ batches, total, onExport, products }) {
                   {b.batch}
                   <div style={{ fontSize: 10, color: 'var(--text3)', fontWeight: 400 }}>{b.batchId}</div>
                 </td>
-                <td style={{ ...td, textAlign: 'left' }}>{b.exam}</td>
-                <td style={{ ...td, textAlign: 'left' }}>{b.finCat}</td>
-                <td style={{ ...td, textAlign: 'left' }}>{b.batchType}</td>
-                <td style={{ ...td, textAlign: 'left' }}>
-                  <span style={{ fontSize: 10.5, fontWeight: 700, padding: '1px 7px', borderRadius: 10,
-                                 background: b.mode === 'paid' ? 'var(--green-bg)' : 'var(--surface2)',
-                                 color: b.mode === 'paid' ? 'var(--green)' : 'var(--text2)' }}>{b.mode}</span>
-                </td>
-                <td style={{ ...td, textAlign: 'left', color: b.status === 'Active' ? 'var(--text)' : 'var(--text3)' }}>{b.status}</td>
-                <td style={{ ...td, textAlign: 'left' }}>{b.language}</td>
-                <td style={{ ...td, textAlign: 'left' }}>{b.start || '—'}</td>
-                <td style={{ ...td, textAlign: 'left' }}>{b.end || '—'}</td>
+                {hasSkus && (
+                  <td style={td}>
+                    {skuCount[b.finCat] ? (
+                      <button onClick={() => setOpenSku(openSku === rowKey ? null : rowKey)}
+                        title={`Show the SKUs mapped to ${b.finCat} with qty sold, revenue and inventory`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 700, padding: '2px 8px',
+                                 borderRadius: 10, cursor: 'pointer', border: '1px solid var(--border)',
+                                 background: openSku === rowKey ? 'var(--accent)' : 'var(--accent-soft)',
+                                 color: openSku === rowKey ? '#fff' : 'var(--accent)' }}>
+                        {num(skuCount[b.finCat])} SKUs
+                        <ChevronDown size={11} style={{ transform: openSku === rowKey ? 'rotate(180deg)' : 'none' }}/>
+                      </button>
+                    ) : (
+                      <span style={{ fontSize: 11, color: 'var(--text3)' }} title="No SKUs are mapped to this finance category in the mapping sheet">—</span>
+                    )}
+                  </td>
+                )}
                 {hasProducts && (
                   <td style={td}>
                     {list.length ? (
@@ -940,7 +1054,29 @@ function BatchTable({ batches, total, onExport, products }) {
                 <td style={{ ...td, fontWeight: 700 }} title={rupee(b.collection)}>{money(b.collection)}</td>
                 <td style={td}>{rupee(b.enrollments ? b.collection / b.enrollments : 0)}</td>
                 <td style={td}>{pct(b.collection, total).toFixed(2)}%</td>
+                <td style={{ ...td, textAlign: 'left' }}>{b.exam}</td>
+                <td style={{ ...td, textAlign: 'left' }}>{b.finCat}</td>
+                <td style={{ ...td, textAlign: 'left' }}>{b.batchType}</td>
+                <td style={{ ...td, textAlign: 'left' }}>
+                  <span style={{ fontSize: 10.5, fontWeight: 700, padding: '1px 7px', borderRadius: 10,
+                                 background: b.mode === 'paid' ? 'var(--green-bg)' : 'var(--surface2)',
+                                 color: b.mode === 'paid' ? 'var(--green)' : 'var(--text2)' }}>{b.mode}</span>
+                </td>
+                <td style={{ ...td, textAlign: 'left', color: b.status === 'Active' ? 'var(--text)' : 'var(--text3)' }}>{b.status}</td>
+                <td style={{ ...td, textAlign: 'left' }}>{b.language}</td>
+                <td style={{ ...td, textAlign: 'left' }}>{b.start || '—'}</td>
+                <td style={{ ...td, textAlign: 'left' }}>{b.end || '—'}</td>
               </tr>
+              {openSku === rowKey && (
+                <tr>
+                  <td colSpan={40} style={{ padding: '10px 14px', background: 'var(--surface2)', borderBottom: '1px solid var(--border)' }}>
+                    {/* The table scrolls sideways; keep the panel inside the visible width. */}
+                    <div style={{ position: 'sticky', left: 14, width: 'min(1100px, calc(100vw - 420px))', minWidth: 520 }}>
+                      <SkuPanel b={b} skus={skus}/>
+                    </div>
+                  </td>
+                </tr>
+              )}
               {isOpen && (
                 <tr>
                   <td colSpan={40} style={{ padding: '10px 14px', background: 'var(--surface2)', borderBottom: '1px solid var(--border)' }}>

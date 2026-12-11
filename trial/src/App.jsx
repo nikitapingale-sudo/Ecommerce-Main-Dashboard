@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { SlidersHorizontal, ChevronDown } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import FilterPanel from './components/FilterPanel';
@@ -266,6 +266,11 @@ export default function App({ userEmail, onLogout }) {
       default:           return <OverviewPage   {...p}/>;
     }
   };
+  // Built only when the page, its data or the filters change. It used to be
+  // rebuilt - every chart and table with it - whenever ANY header state moved:
+  // opening the filter drawer, the "Updating" dot, the clock, the theme.
+  const pageEl = useMemo(renderPage,
+    [page, bundle, filters, setPage, drillTo]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Height comes from .app-shell so it can use dvh: on a phone 100vh is the
   // viewport with the URL bar HIDDEN, so a fixed 100vh puts the bottom of the
@@ -408,7 +413,7 @@ export default function App({ userEmail, onLogout }) {
               ? <StateMsg title="Loading orders from Trino…" sub="First load fetches the full dataset into the API (can take ~a minute); filtering after that is fast." spinner/>
               : error
                 ? <StateMsg title="Could not load data" sub={error} action={{ label:'Retry', onClick: () => load(filters) }} tone="error"/>
-                : renderPage()}
+                : pageEl}
           </div>
         </div>
       </div>

@@ -217,13 +217,14 @@ print('TIMEOUT waiting for %s' % ('dau/funnel' if want_funnel else 'dau')); sys.
     # registry: the 18:22 run on 11 Sep logged "Deploying to Vercel..." and then
     # hung indefinitely, leaving the task at result=1 with nothing published.
     $vercel = Join-Path $env:APPDATA 'npm\vercel.cmd'
-    if (-not (Test-Path $vercel)) { $vercel = 'npx' }
+    # No `npx vercel` fallback (security revalidation E-12): it would download
+    # and run an unpinned CLI with the deploy token in reach.
+    if (-not (Test-Path $vercel)) { Say 'vercel CLI is not installed (npm i -g vercel) - not deploying.'; exit 1 }
     Say "Deploying to Vercel (via $vercel)..."
 
     # Hard timeout as well, so a hung CLI cannot wedge the task until the next
     # run. 15 minutes is generous; a normal deploy is under two.
-    $args = if ($vercel -eq 'npx') { @('--yes','vercel','deploy','--prod','--yes') }
-            else { @('deploy','--prod','--yes') }
+    $args = @('deploy','--prod','--yes')
     $outFile = Join-Path $env:TEMP 'pw-deploy.out'
     $p = Start-Process -FilePath $vercel -ArgumentList $args -WorkingDirectory $trial `
             -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err" `

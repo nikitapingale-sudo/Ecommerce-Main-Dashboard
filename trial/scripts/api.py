@@ -52,6 +52,7 @@ import hmac
 import base64
 import hashlib
 import threading
+import collections
 import datetime
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,6 +65,7 @@ import aggregate  # in-memory aggregation engine
 import fastpath   # DuckDB-over-Parquet accelerator for the heavy parts
 import b2b_sheet  # TEMPORARY: B2B channels sourced from a Google Sheet
 import batches    # Batches Info page (online batches: enrollments & collection)
+import batch_skus # Batches Info: SKUs per finance category + stock (Google Sheets)
 
 # Log lines can contain Unicode (·, emoji); a cp1252-redirected stdout on Windows
 # would otherwise raise mid-request. Make stdout/stderr UTF-8 + lenient.
@@ -102,7 +104,9 @@ API_HOST         = os.getenv("API_HOST", "127.0.0.1")
 # Honor $PORT (Render/Railway/Fly/Heroku inject it) before falling back to 8000.
 API_PORT         = int(os.getenv("API_PORT") or os.getenv("PORT") or "8000")
 API_DEFAULT_DAYS = int(os.getenv("API_DEFAULT_DAYS", "7"))
-API_MAX_LIMIT    = int(os.getenv("API_MAX_LIMIT", "1000000"))
+# E-14: was 1,000,000 while the header documents 100,000. The in-memory dataset
+# load is not subject to this (it passes limit=0); only /orders responses are.
+API_MAX_LIMIT    = int(os.getenv("API_MAX_LIMIT", "100000"))
 # Dataset freshness: 3h (was 6h). Refreshes are non-blocking
 # (stale-while-revalidate) so this never makes a request wait — it only decides
 # how often the background reload fires. Each one is still 8 Trino slices
@@ -126,6 +130,8 @@ except ValueError:
 # Per-IP rate limit for /chat (sliding window). Set CHAT_RATE_MAX=0 to disable.
 CHAT_RATE_MAX    = int(os.getenv("CHAT_RATE_MAX", "30"))
 CHAT_RATE_WINDOW = int(os.getenv("CHAT_RATE_WINDOW", "60"))  # seconds
+# Whole-service cap on LLM questions per hour, whoever asks (E-04). 0 disables.
+CHAT_GLOBAL_MAX  = int(os.getenv("CHAT_GLOBAL_MAX", "600"))
 
 # Auto-retry Groq on transient gateway errors (Cloudflare 5xx / network blips).
 GROQ_RETRIES     = int(os.getenv("GROQ_RETRIES", "2"))
@@ -294,162 +300,14 @@ def _key_lock(key):
 # ── Per-IP sliding-window hit log for /chat rate limiting: { ip: [timestamps] } ──
 _chat_hits = {}
 _chat_rate_lock = threading.Lock()
+_chat_global = collections.deque()
 
-# ── Simple user store for dashboard login ─────────────────────────────────────
-#  Stored at scripts/users.json. Passwords and password-reset codes are stored
-#  ONLY as PBKDF2-HMAC-SHA256 hashes (see _hash_secret / _verify_secret) — never
-#  in cleartext, and never written to any log. Legacy plaintext records created
-#  by earlier builds are transparently verified once and re-hashed on the next
-#  successful login.
+# NOTE: the password-login module that lived here (users.json store, /auth/*
+# routes, lockout counters, reset codes) was removed on 2 Dec 2026. Sign-in is
+# handled by the access gate on Vercel (api/gate/*); nothing called these
+# routes any more, and they were open findings in the security revalidation
+# (E-07 account lockout, E-08 registration oracle, RVN-01 non-atomic store).
 import secrets
-USERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.json")
-AUTH_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auth_log.jsonl")
-_users_lock = threading.Lock()
-_audit_lock = threading.Lock()
-
-RESET_TTL = 900  # reset code valid for 15 minutes
-
-# ── Credential-handling policy (all overridable via env) ──────────────────────
-MIN_PW_LEN        = int(os.getenv("MIN_PW_LEN", "12"))          # minimum password length
-PBKDF2_ITERATIONS = int(os.getenv("PBKDF2_ITERATIONS", "200000"))
-SESSION_TTL       = int(os.getenv("SESSION_TTL", str(12 * 3600)))  # login token lifetime (s)
-RESET_MAX_TRIES   = int(os.getenv("RESET_MAX_TRIES", "5"))     # reset-code guesses before invalidation
-# Per-account login throttle: lock after N failures within the window.
-LOGIN_MAX_FAILS   = int(os.getenv("LOGIN_MAX_FAILS", "5"))
-LOGIN_FAIL_WINDOW = int(os.getenv("LOGIN_FAIL_WINDOW", "900"))  # seconds
-
-# Failed-login tracker: { email: [timestamps] }. Keyed on the account (not the
-# client IP) because X-Forwarded-For is client-controlled/spoofable.
-_login_fails = {}
-_login_fail_lock = threading.Lock()
-
-
-def _hash_secret(plain, iterations=None):
-    """Return a self-describing PBKDF2-SHA256 hash string:
-    'pbkdf2_sha256$<iters>$<salt_b64>$<hash_b64>'. Used for passwords and codes."""
-    iterations = iterations or PBKDF2_ITERATIONS
-    salt = secrets.token_bytes(16)
-    dk = hashlib.pbkdf2_hmac("sha256", str(plain).encode("utf-8"), salt, iterations)
-    return "pbkdf2_sha256${}${}${}".format(
-        iterations, base64.b64encode(salt).decode("ascii"), base64.b64encode(dk).decode("ascii"))
-
-
-def _verify_secret(plain, stored):
-    """Constant-time verify `plain` against a stored secret.
-
-    Returns (ok, is_legacy). `is_legacy` is True when the stored value is a bare
-    plaintext string from an older build — verified directly here so existing
-    accounts keep working; the caller should re-hash it after a successful check.
-    """
-    if not stored:
-        return False, False
-    stored = str(stored)
-    if not stored.startswith("pbkdf2_sha256$"):
-        return hmac.compare_digest(str(plain), stored), True  # legacy plaintext
-    try:
-        _, iters, salt_b64, hash_b64 = stored.split("$", 3)
-        salt = base64.b64decode(salt_b64)
-        expected = base64.b64decode(hash_b64)
-        dk = hashlib.pbkdf2_hmac("sha256", str(plain).encode("utf-8"), salt, int(iters))
-    except Exception:
-        return False, False
-    return hmac.compare_digest(dk, expected), False
-
-
-def _mint_token(u):
-    """Issue a fresh, expiring session token on the user record; return it."""
-    token = secrets.token_urlsafe(32)
-    u["token"] = token
-    u["tokenExp"] = _now() + SESSION_TTL
-    return token
-
-
-def _login_locked(email):
-    """True if the account currently has too many recent failed logins."""
-    if LOGIN_MAX_FAILS <= 0:
-        return False
-    cutoff = _now() - LOGIN_FAIL_WINDOW
-    with _login_fail_lock:
-        hits = [t for t in _login_fails.get(email, []) if t > cutoff]
-        _login_fails[email] = hits
-        return len(hits) >= LOGIN_MAX_FAILS
-
-
-def _record_login_fail(email):
-    with _login_fail_lock:
-        hits = [t for t in _login_fails.get(email, []) if t > _now() - LOGIN_FAIL_WINDOW]
-        hits.append(_now())
-        _login_fails[email] = hits
-
-
-def _clear_login_fails(email):
-    with _login_fail_lock:
-        _login_fails.pop(email, None)
-
-
-def send_reset_email(to, code):
-    """Email a reset code via SMTP if configured; otherwise log it (fallback).
-
-    Configure with env vars: SMTP_HOST, SMTP_PORT (587), SMTP_USER, SMTP_PASS,
-    SMTP_FROM (defaults to SMTP_USER). Returns True if an email was actually sent.
-    """
-    host = os.getenv("SMTP_HOST")
-    if not host:
-        # No mail server configured. We deliberately do NOT log or write the code
-        # anywhere (a reset code is a credential — see report F-07). Configure the
-        # SMTP_* env vars so codes can be emailed to users.
-        dbm.log(f"[RESET] code generated for {to} but SMTP is not configured — set SMTP_* env vars to deliver it")
-        return False
-    import smtplib, ssl
-    from email.message import EmailMessage
-    user = os.getenv("SMTP_USER"); pw = os.getenv("SMTP_PASS")
-    sender = os.getenv("SMTP_FROM", user)
-    port = int(os.getenv("SMTP_PORT", "587"))
-    msg = EmailMessage()
-    msg["Subject"] = "PW Orders Hub — Password reset code"
-    msg["From"] = sender; msg["To"] = to
-    msg.set_content(f"Your password reset code is: {code}\n\n"
-                    f"Enter it on the login screen to set a new password. "
-                    f"It expires in {RESET_TTL // 60} minutes.\n\n— PW Orders Intelligence Hub")
-    with smtplib.SMTP(host, port, timeout=20) as s:
-        s.starttls(context=ssl.create_default_context())
-        if user:
-            s.login(user, pw)
-        s.send_message(msg)
-    return True
-
-
-def _audit(email, action, result, ip=""):
-    """Append one auth-attempt record (incl. failures) to auth_log.jsonl.
-
-    NOTE: never record password or reset-code material here (report F-03).
-    """
-    rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "email": email,
-           "action": action, "result": result, "ip": ip}
-    try:
-        with _audit_lock:
-            with open(AUTH_LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-
-
-def _load_users():
-    try:
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
-        return {}
-
-
-def _save_users(users):
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(users, f, indent=2, ensure_ascii=False)
-
-
-def _now_iso():
-    # local time string; avoids importing datetime util elsewhere
-    return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _now():
@@ -2115,7 +1973,10 @@ def groq_chat_iter(question, context, history):
             try:
                 out = run_chat_tool(ds, fn.get("name"), fargs)
             except Exception as err:
-                out = {"error": f"tool failed: {err}"}
+                # Detail to the server log only (E-06): the tool result is sent
+                # on to the external LLM and can be echoed back to the user.
+                dbm.log(f"ERROR chat tool {fn.get('name')}: {err}")
+                out = {"error": "tool failed"}
             messages.append({
                 "role": "tool", "tool_call_id": tc.get("id"), "name": fn.get("name"),
                 "content": json.dumps(out, ensure_ascii=False, default=str)[:TOOL_RESULT_CAP],
@@ -2154,16 +2015,31 @@ def _chat_rate_ok(ip):
     now = _now()
     cutoff = now - CHAT_RATE_WINDOW
     with _chat_rate_lock:
+        # E-04: prune every caller's expired hits on each call, so the table
+        # cannot grow without bound, and enforce one GLOBAL hourly budget that
+        # no change of identity can lift (protects the metered LLM key).
+        for k in [k for k, v in _chat_hits.items() if not v or v[-1] <= cutoff]:
+            del _chat_hits[k]
+        g_cut = now - 3600
+        while _chat_global and _chat_global[0] <= g_cut:
+            _chat_global.popleft()
+        if CHAT_GLOBAL_MAX > 0 and len(_chat_global) >= CHAT_GLOBAL_MAX:
+            return False
         hits = [t for t in _chat_hits.get(ip, []) if t > cutoff]
         if len(hits) >= CHAT_RATE_MAX:
             _chat_hits[ip] = hits
             return False
         hits.append(now)
         _chat_hits[ip] = hits
+        _chat_global.append(now)
         return True
 
 
 class _BodyTooLarge(Exception):
+    pass
+
+
+class _BadContentType(Exception):
     pass
 
 
@@ -2177,10 +2053,6 @@ _MAX_DEPTH, _MAX_LIST, _MAX_STR = 5, 10000, 10000
 # field -> (allowed types, max length for str/list, (min, max) for numbers)
 _STR, _INT, _BOOL, _DICT, _LIST = (str,), (int,), (bool,), (dict,), (list,)
 _FIELD_RULES = {
-    "/auth/register": {"email": (_STR, 254), "password": (_STR, 256)},
-    "/auth/login":    {"email": (_STR, 254), "password": (_STR, 256)},
-    "/auth/forgot":   {"email": (_STR, 254)},
-    "/auth/reset":    {"email": (_STR, 254), "code": (_STR, 32), "password": (_STR, 256)},
     "/chat":          {"question": (_STR, 4000), "message": (_STR, 4000), "context": (_DICT, None),
                        "history": (_LIST, 50), "stream": (_BOOL, None)},
     "/export-summary": {"kind": (_STR, 40), "filters": (_DICT, None)},
@@ -2250,7 +2122,9 @@ def _validate_body(path, body):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "PWTrinoAPI/1.0"
+    # E-23: no product/version banner (the default also appends the Python version).
+    server_version = "api"
+    sys_version = ""
     # F-19: a slow or idle client cannot hold a worker thread forever.
     timeout = int(os.getenv("API_SOCKET_TIMEOUT", "120"))
 
@@ -2266,15 +2140,27 @@ class Handler(BaseHTTPRequestHandler):
         # else: omit the header entirely -> browser blocks the cross-origin read.
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        # E-13: this is called on every response path (JSON, CSV, SSE, OPTIONS),
+        # so the hardening headers ride along here. The API serves data only -
+        # nothing it returns should ever be rendered, framed or sniffed.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("Cross-Origin-Resource-Policy", "same-site")
 
     def _send_json(self, status, body_bytes):
         accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
         out = body_bytes
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self._cors()
         if accepts_gzip and len(body_bytes) > 1024:
-            out = gzip.compress(body_bytes)
+            # Level 5, not the default 9: within a few percent of the size for
+            # a fraction of the CPU, and this runs on every response, cache
+            # hits included.
+            out = gzip.compress(body_bytes, compresslevel=5)
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
@@ -2330,6 +2216,7 @@ class Handler(BaseHTTPRequestHandler):
         out = gzip.compress(data) if accepts_gzip and len(data) > 1024 else data
         self.send_response(200)
         self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self._cors()
         self.send_header("Content-Disposition", f"attachment; filename={filename}")
         if out is not data:
@@ -2348,6 +2235,10 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         if length > MAX_BODY_BYTES:
             raise _BodyTooLarge()
+        # E-05: a body must be declared as JSON; anything else is ignored unread.
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise _BadContentType()
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8")) or {}
@@ -2389,9 +2280,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
             dbm.log(f"chat ({GROQ_MODEL}) {len(question)}-char question -> {produced} chars in {_now()-t0:.1f}s")
         except Exception as err:
-            dbm.log(f"ERROR /chat: {err}")
+            ref = secrets.token_hex(4)
+            dbm.log(f"ERROR /chat ref={ref}: {err}")
             try:
-                emit({"error": str(err)})
+                # Detail stays in the server log (E-06); the widget only needs
+                # to know it should answer from its local rules instead.
+                emit({"error": f"chat failed (ref {ref})"})
             except Exception:
                 pass  # client gone / broken pipe
 
@@ -2500,9 +2394,7 @@ class Handler(BaseHTTPRequestHandler):
             # and a full one are different responses for the same filters, and
             # serving one for the other would silently hand a page half its
             # data — likewise a bundle grouped on 3 dimensions vs all 20.
-            key = json.dumps({"f": filters, "p": sorted(parts) if parts else None,
-                              "d": sorted(dims) if dims else None,
-                              "g": sorted(grans) if grans else None}, sort_keys=True)
+            key = _summary_key(filters, parts, dims, grans)
             with _cache_lock:
                 hit = _summary_cache.get(key)
                 if hit and hit[0] > _now():
@@ -2592,6 +2484,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             t0 = _now()
             out = batches.payload(filters if isinstance(filters, dict) else {})
+            # SKUs mapped to each finance category (Publication Marker Mapping
+            # sheet) with component-level sales for the page's date window and
+            # current stock. Fail-soft: the batch figures never wait on a sheet
+            # or on the orders dataset being wrong. `out` is the cached payload
+            # object, so attach to a copy.
+            out = dict(out)
+            try:
+                m = out.get("meta") or {}
+                comp = component_summary({"dateFrom": m.get("dateFrom"), "dateTo": m.get("dateTo"),
+                                          "lineStatusesExclude": batch_skus.LINE_STATUS_EXCLUDE}, limit=0)
+                out["skus"] = batch_skus.build(comp["rows"], m.get("dateFrom"), m.get("dateTo"))
+            except Exception as err:
+                dbm.log(f"batches: SKU block skipped ({type(err).__name__}: {err})")
+                out["skus"] = {"available": False}
             body = json.dumps(out, ensure_ascii=False, default=str).encode("utf-8")
             dbm.log(f"batches -> {len(out['batches'])} batch rows in {_now()-t0:.2f}s")
             self._send_json(200, body)
@@ -2606,7 +2512,8 @@ class Handler(BaseHTTPRequestHandler):
             dbm.log(f"export-summary {kind}: {len(rows)} rows in {_now()-t0:.2f}s")
             self._send_csv(csv_text, f"{kind}_summary.csv")
         except ValueError as err:
-            self._error(400, str(err))
+            dbm.log(f"export-summary rejected: {err}")
+            self._error(400, "unknown export kind")
         except Exception as err:
             dbm.log(f"ERROR /export-summary: {err}")
             self._internal_error("export-summary", err)
@@ -2620,6 +2527,7 @@ class Handler(BaseHTTPRequestHandler):
             out = gzip.compress(data) if accepts_gzip and len(data) > 1024 else data
             self.send_response(200)
             self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self._cors()
             self.send_header("Content-Disposition", "attachment; filename=raw_orders.csv")
             if out is not data:
@@ -2642,6 +2550,9 @@ class Handler(BaseHTTPRequestHandler):
                                 limit=min(int(limit), 2000),
                                 search=str(search))
             self._send_json(200, json.dumps(page, ensure_ascii=False, default=str).encode("utf-8"))
+            dbm.log(f"AUDIT rows by={self._client_id()} offset={int(offset)} "
+                    f"returned={len(page.get('rows') or [])} search={'yes' if search else 'no'} "
+                    f"filters={json.dumps(filters, sort_keys=True, default=str)[:300]}")
         except Exception as err:
             dbm.log(f"ERROR /rows: {err}")
             self._internal_error("rows", err)
@@ -2655,126 +2566,14 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json_body()
         except _BodyTooLarge:
             return self._error(413, "payload too large")
+        except _BadContentType:
+            return self._error(415, "Content-Type must be application/json")
         bad = _validate_body(path, body)
         if bad:
             return self._error(400, f"invalid request: {bad}")
         filters = body.get("filters", body) or {}
 
-        # ── Auth ──
-        # NOTE: there is no /auth/check (it disclosed account existence — report
-        # F-22). The client picks Sign in vs Create account itself.
         ip = self._client_id()
-
-        def _auth_ok(email_, u_):
-            """Common success path: bump stats, mint an expiring token, persist."""
-            u_["lastLogin"] = _now_iso()
-            u_["logins"] = u_.get("logins", 0) + 1
-            token_ = _mint_token(u_)
-            return {"token": token_, "email": email_, "expiresAt": u_["tokenExp"]}
-
-        if path.endswith("/auth/register"):
-            email = (body.get("email") or "").strip().lower()
-            pw = body.get("password") or ""
-            if not email or "@" not in email or len(pw) < MIN_PW_LEN:
-                _audit(email, "register", "invalid", ip)
-                return self._error(400, f"Valid email and a password (min {MIN_PW_LEN} chars) are required.")
-            with _users_lock:
-                users = _load_users()
-                if email in users:
-                    _audit(email, "register", "already_exists", ip)
-                    return self._error(409, "This email is already registered — please log in.")
-                users[email] = {"password": _hash_secret(pw), "createdAt": _now_iso(),
-                                "lastLogin": _now_iso(), "logins": 0}
-                resp = _auth_ok(email, users[email])
-                _save_users(users)
-            _audit(email, "register", "success", ip)
-            dbm.log(f"AUTH register: {email}")
-            return self._send_json(200, json.dumps(resp).encode("utf-8"))
-
-        if path.endswith("/auth/forgot"):
-            email = (body.get("email") or "").strip().lower()
-            emailed = False
-            code = None
-            with _users_lock:
-                users = _load_users()
-                u = users.get(email)
-                if u:
-                    code = f"{secrets.randbelow(900000) + 100000}"
-                    # Store only a HASH of the code (report F-07), with an attempt counter.
-                    u["reset"] = {"codeHash": _hash_secret(code), "exp": _now() + RESET_TTL, "tries": 0}
-                    _save_users(users)
-            if code is not None:
-                emailed = send_reset_email(email, code)
-                _audit(email, "forgot", "emailed" if emailed else "not_delivered", ip)
-            else:
-                _audit(email, "forgot", "no_account", ip)
-            # Generic response — never reveal whether the email exists.
-            return self._send_json(200, json.dumps({
-                "sent": True, "emailed": emailed,
-                "note": None if emailed else "If that email has an account, a reset code has been sent."
-            }).encode("utf-8"))
-
-        if path.endswith("/auth/reset"):
-            email = (body.get("email") or "").strip().lower()
-            code = (body.get("code") or "").strip()
-            pw = body.get("password") or ""
-            if len(pw) < MIN_PW_LEN:
-                return self._error(400, f"New password must be at least {MIN_PW_LEN} characters.")
-            with _users_lock:
-                users = _load_users()
-                u = users.get(email)
-                r = (u or {}).get("reset")
-                if not u or not r:
-                    _audit(email, "reset", "no_request", ip)
-                    return self._error(400, "No reset was requested for this email.")
-                if _now() > r.get("exp", 0):
-                    u.pop("reset", None); _save_users(users)
-                    _audit(email, "reset", "expired", ip)
-                    return self._error(400, "Reset code has expired — request a new one.")
-                ok, _legacy = _verify_secret(code, r.get("codeHash"))
-                if not ok:
-                    r["tries"] = r.get("tries", 0) + 1
-                    if r["tries"] >= RESET_MAX_TRIES:
-                        u.pop("reset", None)  # burn the code after too many guesses
-                        _audit(email, "reset", "locked_out", ip)
-                        _save_users(users)
-                        return self._error(429, "Too many incorrect codes — request a new reset code.")
-                    _save_users(users)
-                    _audit(email, "reset", "wrong_code", ip)
-                    return self._error(401, "Incorrect reset code.")
-                u["password"] = _hash_secret(pw)
-                u.pop("reset", None)
-                resp = _auth_ok(email, u)
-                _save_users(users)
-            _clear_login_fails(email)
-            _audit(email, "reset", "success", ip)
-            dbm.log(f"AUTH reset: {email}")
-            return self._send_json(200, json.dumps(resp).encode("utf-8"))
-
-        if path.endswith("/auth/login"):
-            email = (body.get("email") or "").strip().lower()
-            pw = body.get("password") or ""
-            if _login_locked(email):
-                _audit(email, "login", "locked_out", ip)
-                return self._error(429, "Too many failed attempts. Please wait a few minutes and try again.")
-            with _users_lock:
-                users = _load_users()
-                u = users.get(email)
-                ok, legacy = _verify_secret(pw, (u or {}).get("password")) if u else (False, False)
-                if not u or not ok:
-                    # Uniform response for unknown-account vs wrong-password (report F-22).
-                    if u:
-                        _record_login_fail(email)  # only throttle real accounts
-                    _audit(email, "login", "no_account" if not u else "wrong_password", ip)
-                    return self._error(401, "Invalid email or password.")
-                if legacy:
-                    u["password"] = _hash_secret(pw)  # upgrade legacy plaintext to a hash
-                resp = _auth_ok(email, u)
-                _save_users(users)
-            _clear_login_fails(email)
-            _audit(email, "login", "success", ip)
-            dbm.log(f"AUTH login: {email}")
-            return self._send_json(200, json.dumps(resp).encode("utf-8"))
 
         # ── Chatbot (EcomWallah → Groq LLM) ──
         if path.endswith("/chat"):
@@ -2798,6 +2597,7 @@ class Handler(BaseHTTPRequestHandler):
                     "fallback": True,
                 }).encode("utf-8"))
 
+            dbm.log(f"AUDIT chat by={ip} chars={len(question)} model={GROQ_MODEL}")
             if want_stream:
                 return self._chat_stream(question, context, history)
 
@@ -2877,13 +2677,17 @@ class Handler(BaseHTTPRequestHandler):
             # frame immediately. refresh-and-deploy.ps1 took that for "loaded"
             # on 25 Sep, snapshotted data through 23 Sep and published it while
             # the reload — which reached 25 Sep — was still running.
+            #
+            # E-23: /health is the one route reachable without credentials (the
+            # watchdog polls it through the tunnel), so an anonymous caller gets
+            # liveness only. Table names, limits and dataset state go to local
+            # scripts and the gated proxy.
+            if not (self._is_direct_local() or self._proxy_ok()):
+                self._send_json(200, b'{"status": "ok"}')
+                return
             ds = _dataset.get("ds")
             self._send_json(200, json.dumps({
                 "status": "ok",
-                "engine": "trino",
-                "table": dbm.ORDERS_TABLE,
-                "defaultDays": API_DEFAULT_DAYS,
-                "maxLimit": API_MAX_LIMIT,
                 "datasetRefreshing": bool(_refresh_running),
                 "datasetRows": int(len(ds.df)) if ds is not None else 0,
                 "datasetMaxDate": getattr(ds, "max_date", None) if ds is not None else None,
@@ -2939,7 +2743,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # Quieter, single-line access logs through dbm.log
     def log_message(self, fmt, *a):
-        dbm.log("HTTP " + (fmt % a))
+        # E-27: every request line carries the caller (the signed-in viewer's
+        # email when it came through the gated proxy), so data reads, exports
+        # and chat calls are all attributable from this one log.
+        try:
+            who = self._client_id()
+        except Exception:
+            who = "?"                      # request failed before headers parsed
+        dbm.log(f"HTTP {who} " + (fmt % a))
 
 
 # ── Filter cache warming ─────────────────────────────────────────────────────
@@ -2958,13 +2769,36 @@ class Handler(BaseHTTPRequestHandler):
 #  waiting, and it stops early if the dataset is swapped under it.
 
 
+def _summary_key(filters, parts, dims, grans):
+    """Cache key for a /summary bundle, the SAME for every spelling of a filter.
+
+    The key used to be the raw filter dict. The browser sends every filter key
+    it knows, most of them empty (`channels: []`, `deliveryDateFrom: ""`), while
+    the warm below builds a dict holding only the keys that are set — so the two
+    never produced the same string and NOT ONE warmed bundle was ever served to
+    a real click (found 1 Dec 2026). Ticking the same two channels in a
+    different order missed too. An empty value filters nothing and list order
+    changes nothing, so neither belongs in the key.
+    """
+    f = {}
+    for k, v in (filters or {}).items() if isinstance(filters, dict) else ():
+        if v is None or v == "" or v == [] or v == ():
+            continue
+        f[k] = sorted(v, key=str) if isinstance(v, (list, tuple)) else v
+    return json.dumps({"f": f, "p": sorted(parts) if parts else None,
+                       "d": sorted(dims) if dims else None,
+                       "g": sorted(grans) if grans else None}, sort_keys=True, default=str)
+
+
 def _warm_filters(ds):
     """Precompute the bundles a user is most likely to ask for next."""
     from datetime import date, timedelta
     today = date.today()
     yest = (today - timedelta(days=1)).isoformat()
-    base_excl = ["Cancelled", "cancelled", "Refunded", "returned", "Returned",
-                 "Shipped & Returned"]
+    # The dashboard's REAL default exclusion (DEFAULT_LINE_STATUS_EXCLUDE in
+    # dataEngine.js). This was a hand-written six-status list, so every warmed
+    # bundle answered a filter no page ever sends.
+    base_excl = list(batch_skus.LINE_STATUS_EXCLUDE)
     # MIRRORS src/pageNeeds.js. Warming a different shape populates a cache key
     # no page ever requests, so these must stay in step with that file.
     #
@@ -2977,9 +2811,11 @@ def _warm_filters(ds):
          ("channel", "payment", "orderCategory", "orderStatus",
           "parent", "materialType", "purchaseLevel")),
         ("sku", ("meta", "metrics", "sku"), ()),
-        ("components", ("meta", "metrics", "hierarchy"), ()),
+        # Component Level Summary, Raw Data, Batches: the page fetches its own
+        # data, so the bundle request is just the header figures.
+        ("base", ("meta", "metrics"), ()),
         ("coupons", ("meta", "metrics", "couponStats"), ("coupon",)),
-        ("targets", ("meta", "metrics", "targetAchievement"), ()),
+        ("targets", ("targetAchievement",), ()),         # what fetchTargets asks for
         ("funnel", ("meta", "metrics", "date"), ()),
         ("pendency", ("meta", "metrics", "pendency"),
          ("orderStatus", "parent", "channel")),
@@ -3050,6 +2886,10 @@ def _warm_filters(ds):
 
     jobs = [(flt, parts, dims) for flt in combos]
     for _name, p_, d_ in PAGE_SHAPES[1:]:
+        # needsFor() in pageNeeds.js adds `by` to any page that lists
+        # dimensions (the tables are only built when `by` is requested).
+        if d_ and "by" not in p_:
+            p_ = tuple(p_) + ("by",)
         jobs.append((f(), p_, d_))
         jobs.extend((f(channels=[c]), p_, d_) for c in top_channels)
 
@@ -3122,10 +2962,7 @@ def _warm_filters(ds):
         if _dataset["ds"] is not ds:
             dbm.log("Warm: dataset changed under us — stopping.")
             break
-        key = json.dumps({"f": flt,
-                          "p": sorted(p_) if p_ else None,
-                          "d": sorted(d_) if d_ else None,
-                          "g": None}, sort_keys=True)
+        key = _summary_key(flt, p_, d_, None)
         with _cache_lock:
             if key in _summary_cache and _summary_cache[key][0] > _now():
                 continue

@@ -147,6 +147,12 @@ export default function ChatWidget({ data }) {
           </div>
 
           {/* Input */}
+          {/* Security revalidation E-28: say plainly that the question leaves PW. */}
+          {!llmDown && (
+            <div style={{ padding:'6px 12px 0', fontSize:10.5, lineHeight:1.4, color:'var(--text3)' }}>
+              Questions and the figures needed to answer them are processed by an external AI service (Groq). Do not type customer names, phone numbers or other personal data.
+            </div>
+          )}
           <div style={{ display:'flex', gap:8, padding:'10px', borderTop:'1px solid var(--border)' }}>
             <input value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') ask(); }}
               disabled={busy}

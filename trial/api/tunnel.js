@@ -15,7 +15,7 @@ export const config = {
   maxDuration: 60,
 };
 
-import { readSession, readCookie, SESSION_COOKIE, secretReady } from './_gate/store.js';
+import { readSession, readCookie, SESSION_COOKIE, secretReady, sessionOk } from './_gate/store.js';
 
 const UPSTREAM = process.env.TUNNEL_URL || '';
 // Shared with the backend (API_PROXY_KEY in scripts/llm.env). The backend
@@ -34,7 +34,7 @@ export default async function handler(req, res) {
   // session gets data. Signature + expiry are checked here; revocation takes
   // effect at the viewer's next page load (/gate/check re-reads the store).
   const sess = readSession(readCookie(req, SESSION_COOKIE));
-  if (!sess) {
+  if (!sessionOk(sess)) {
     return res.status(401).json({ error: 'Please sign in to the dashboard again.' });
   }
 

@@ -58,7 +58,7 @@ export default function CouponsPage({ data, filters }) {
             <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} tickFormatter={fmtCr}/>
             <YAxis type="category" dataKey="coupon" tick={{ fill:'var(--text2)', fontSize:10 }} width={110} tickLine={false} axisLine={false}/>
             <Tooltip content={<TT/>}/>
-            <Bar dataKey="revenue" name="Revenue" radius={[0,3,3,0]}>
+            <Bar isAnimationActive={false} dataKey="revenue" name="Revenue" radius={[0,3,3,0]}>
               {cs.slice(0, 12).map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]}/>)}
             </Bar>
           </BarChart>

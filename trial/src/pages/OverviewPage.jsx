@@ -426,7 +426,7 @@ function DrillModal({ drill, data, onClose }) {
               <XAxis dataKey="date" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={40} tickFormatter={isMoney ? fmtCr : undefined}/>
               <Tooltip content={<TT/>}/>
-              <Area type="monotone" dataKey={field === 'qty' ? 'qty' : field === 'revenue' ? 'revenue' : 'orders'}
+              <Area isAnimationActive={false} type="monotone" dataKey={field === 'qty' ? 'qty' : field === 'revenue' ? 'revenue' : 'orders'}
                     name={label} stroke="#4f46e5" strokeWidth={2} fill="url(#dg)" dot={false}/>
             </AreaChart>
           </ResponsiveContainer>
@@ -785,7 +785,7 @@ ${fullMoney(m.delCharges)}`}/>
                 <AreaChart data={trend} margin={{ top:4, right:0, bottom:0, left:0 }}>
                   <YAxis tick={{ fill:'var(--text3)', fontSize:9.5 }} tickLine={false} axisLine={false} width={AXIS_W}/>
                   <XAxis dataKey="date" tick={false} axisLine={false} tickLine={false} height={PLOT_X_H}/>
-                  <Area dataKey="orders" stroke="none" fill="none"/>
+                  <Area isAnimationActive={false} dataKey="orders" stroke="none" fill="none"/>
                 </AreaChart>
               </ResponsiveContainer>
             </div>
@@ -812,8 +812,8 @@ ${fullMoney(m.delCharges)}`}/>
               <YAxis tick={false} axisLine={false} tickLine={false} width={AXIS_W}/>
               <Tooltip content={<TT/>}/>
               <Legend wrapperStyle={{ fontSize:11, paddingTop:6 }} iconType="plainline"/>
-              <Area type="monotone" dataKey="orders" name="Orders" stroke="var(--series-1)" strokeWidth={2} fill="url(#ga)" dot={false}/>
-              <Area type="monotone" dataKey="qty"    name="Qty"    stroke="var(--series-3)" strokeWidth={2} fill="url(#gb)" dot={false}/>
+              <Area isAnimationActive={false} type="monotone" dataKey="orders" name="Orders" stroke="var(--series-1)" strokeWidth={2} fill="url(#ga)" dot={false}/>
+              <Area isAnimationActive={false} type="monotone" dataKey="qty"    name="Qty"    stroke="var(--series-3)" strokeWidth={2} fill="url(#gb)" dot={false}/>
             </AreaChart>
           </ResponsiveContainer>
               </div>
@@ -834,7 +834,7 @@ ${fullMoney(m.delCharges)}`}/>
               <XAxis dataKey="date" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} tickFormatter={shortDate}/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={80} tickFormatter={fmtCr}/>
               <Tooltip content={<TT/>} cursor={{ fill:'var(--surface2)' }}/>
-              <Bar dataKey="revenue" name="Revenue" fill="var(--series-1)" radius={[4,4,0,0]} maxBarSize={64}/>
+              <Bar isAnimationActive={false} dataKey="revenue" name="Revenue" fill="var(--series-1)" radius={[4,4,0,0]} maxBarSize={64}/>
             </BarChart>
           </ResponsiveContainer>
         </Card>

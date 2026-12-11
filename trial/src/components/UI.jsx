@@ -363,11 +363,13 @@ export function DataTable({ title, data, columns, filename='export', maxH=420,
   }, [data, keys, q]);
 
   const handleSort = k => { if (sk===k) setSd(d=>d==='asc'?'desc':'asc'); else { setSk(k); setSd('desc'); } setPage(0); };
-  const sorted = sk ? [...filtered].sort((a,b) => {
+  // Memoised: this re-sorted the whole table (9,000+ rows on Geographic) on
+  // every render of the page, not just when the sort or the data changed.
+  const sorted = useMemo(() => (sk ? [...filtered].sort((a,b) => {
     const v1=a[sk], v2=b[sk];
     const c = typeof v1==='number' ? v1-v2 : String(v1||'').localeCompare(String(v2||''));
     return sd==='asc' ? c : -c;
-  }) : filtered;
+  }) : filtered), [filtered, sk, sd]);
   const totalP = Math.max(1, Math.ceil(sorted.length / PS));
   const curPage = Math.min(page, totalP - 1);
   const paged  = sorted.slice(curPage*PS, (curPage+1)*PS);

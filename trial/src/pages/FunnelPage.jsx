@@ -331,7 +331,7 @@ export default function FunnelPage({ data }) {
               <YAxis tick={{ fontSize:11, fill:'var(--text3)' }} tickLine={false} axisLine={false}
                      width={44} tickFormatter={v => `${v}%`}/>
               <Tooltip content={<TT/>}/>
-              <Line type="monotone" dataKey="cvr" name="Overall CVR" stroke="var(--accent)"
+              <Line isAnimationActive={false} type="monotone" dataKey="cvr" name="Overall CVR" stroke="var(--accent)"
                     strokeWidth={2} dot={false} activeDot={{ r:4 }}/>
             </LineChart>
           </ResponsiveContainer>

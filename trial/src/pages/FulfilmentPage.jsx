@@ -95,8 +95,8 @@ export default function FulfilmentPage({ data, filters }) {
               <XAxis dataKey="date" tick={{ fill:'var(--text3)', fontSize:9 }} tickLine={false} axisLine={false}/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={30}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Orders" fill="#4f46e5" radius={[3,3,0,0]}/>
-              <Bar dataKey="lines"  name="Lines"  fill="#0891b2" radius={[3,3,0,0]}/>
+              <Bar isAnimationActive={false} dataKey="orders" name="Orders" fill="#4f46e5" radius={[3,3,0,0]}/>
+              <Bar isAnimationActive={false} dataKey="lines"  name="Lines"  fill="#0891b2" radius={[3,3,0,0]}/>
             </BarChart>
           </ResponsiveContainer>
         </Card>
@@ -118,7 +118,7 @@ export default function FulfilmentPage({ data, filters }) {
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={100} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="lines" name="Order Lines" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="lines" name="Order Lines" radius={[0,3,3,0]}>
                 {byItemStatus.map((s,i)=><Cell key={i} fill={ITEM_STATUS_COLOR[s.name]||COLORS[i]}/>)}
               </Bar>
             </BarChart>
@@ -131,7 +131,7 @@ export default function FulfilmentPage({ data, filters }) {
               <XAxis dataKey="date" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={30}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Orders" fill="#059669" radius={[3,3,0,0]}/>
+              <Bar isAnimationActive={false} dataKey="orders" name="Orders" fill="#059669" radius={[3,3,0,0]}/>
             </BarChart>
           </ResponsiveContainer>
         </Card>

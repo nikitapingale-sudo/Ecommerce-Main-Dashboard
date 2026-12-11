@@ -340,7 +340,7 @@ function writeRawTab_(rows) {
   });
 
   sh.getRange(1, 1, out.length, cols.length)
-    .setValues(out)
+    .setValues(safeGrid_(out))
     .setFontFamily('Inter')
     .setFontSize(10);
   sh.getRange(1, 1, 1, cols.length)
@@ -404,7 +404,7 @@ function writeReportTab_(rows, reportDate) {
   sh.getRange(r, 1, 1, 3).setValues([['Metric', 'Value', 'Change']]);
   styleHeader_(sh.getRange(r, 1, 1, 3));
   r++;
-  sh.getRange(r, 1, kpis.length, 3).setValues(kpis)
+  sh.getRange(r, 1, kpis.length, 3).setValues(safeGrid_(kpis))
     .setBorder(true, true, true, true, true, true, C.border, SpreadsheetApp.BorderStyle.SOLID);
   sh.getRange(r,     2, 1, 1).setNumberFormat('#,##0');
   sh.getRange(r + 1, 2, 1, 1).setNumberFormat('₹#,##0.00" L"');
@@ -527,7 +527,7 @@ function writeSectionTable_(sh, r, title, data, withDelta) {
          numOrBlank_(d.aov), pctNum_(d.revenue_contribution_pct)];
   });
 
-  sh.getRange(r, 1, body.length, head.length).setValues(body).setFontSize(10)
+  sh.getRange(r, 1, body.length, head.length).setValues(safeGrid_(body)).setFontSize(10)
     .setBorder(true, true, true, true, true, true, C.border, SpreadsheetApp.BorderStyle.SOLID);
 
   // Number formats
@@ -589,7 +589,7 @@ function writeTargetTable_(sh, r, title, data) {
     return [targetLabel_(d.entity), numOrBlank_(d.revenue_lakhs), numOrBlank_(d.target_lakhs),
             pctNum_(d.achieved_pct)];
   });
-  sh.getRange(r, 1, body.length, head.length).setValues(body).setFontSize(10)
+  sh.getRange(r, 1, body.length, head.length).setValues(safeGrid_(body)).setFontSize(10)
     .setBorder(true, true, true, true, true, true, C.border, SpreadsheetApp.BorderStyle.SOLID);
   sh.getRange(r, 2, body.length, 2).setNumberFormat('₹#,##0.00" L"');
   sh.getRange(r, 4, body.length, 1).setNumberFormat('0.0%');
@@ -646,7 +646,7 @@ function writeOrderHealthTable_(sh, r, title, data, scope) {
     return line;
   });
 
-  sh.getRange(r, 1, body.length, head.length).setValues(body).setFontSize(10)
+  sh.getRange(r, 1, body.length, head.length).setValues(safeGrid_(body)).setFontSize(10)
     .setBorder(true, true, true, true, true, true, C.border, SpreadsheetApp.BorderStyle.SOLID);
   sh.getRange(r, 2, body.length, head.length - 1).setHorizontalAlignment('right');
 
@@ -681,7 +681,7 @@ function writeMoverTable_(sh, r, title, data) {
   var body = data.map(function (d) {
     return [d.entity, Number(d.qty || 0), Number(d.qty_prev || 0), Number(d.qty_diff || 0)];
   });
-  sh.getRange(r, 1, body.length, 4).setValues(body).setFontSize(10)
+  sh.getRange(r, 1, body.length, 4).setValues(safeGrid_(body)).setFontSize(10)
     .setBorder(true, true, true, true, true, true, C.border, SpreadsheetApp.BorderStyle.SOLID);
   sh.getRange(r, 2, body.length, 3).setNumberFormat('#,##0').setHorizontalAlignment('right');
   sh.getRange(r, 4, body.length, 1).setNumberFormat('+#,##0;-#,##0;0');
@@ -1043,6 +1043,24 @@ function fmtLakh_(v) {
 function prettyDate_(iso) {
   var d = new Date(iso + 'T00:00:00');
   return Utilities.formatDate(d, Session.getScriptTimeZone(), 'EEEE, d MMMM yyyy');
+}
+
+/* Security revalidation E-15 (formula injection). setValues() treats a string
+   starting with = + - @ (or a tab / carriage return) as a formula, so a product
+   or channel name such as "=IMPORTXML(...)" arriving in the CSV would execute
+   in this sheet. Every data grid goes through here first: such text gets a
+   leading apostrophe, which Sheets stores as plain text and does not display.
+   Real numbers (already typed as Number, or strings like "-5.2%") are left
+   alone so formats and sorting keep working. */
+function safeCell_(v) {
+  if (typeof v !== 'string' || v === '') return v;
+  if (!/^[=+\-@\t\r]/.test(v)) return v;
+  if (/^[+\-]?[\d.,]+%?$/.test(v)) return v;
+  return "'" + v;
+}
+
+function safeGrid_(grid) {
+  return grid.map(function (row) { return row.map(safeCell_); });
 }
 
 function esc_(s) {

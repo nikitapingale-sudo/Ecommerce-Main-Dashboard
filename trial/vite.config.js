@@ -20,6 +20,8 @@ export default defineConfig(({ command, mode }) => {
     server: {
       // Loopback only, no cross-origin reads of the dev server (security review F-24).
       host: '127.0.0.1', port: 5173, strictPort: false, open: true, cors: false,
+      // Never serve secrets or local state, even to localhost (revalidation E-25).
+      fs: { deny: ['.env', '.env.*', '**/*.env', '**/users.json', '**/*.jsonl', '**/*.pem', '**/*.key'] },
       proxy: {
         '/api': {
           target: env.VITE_API_BASE_URL || 'http://localhost:8000',

@@ -57,7 +57,7 @@ ${fullMoney(c.revenue)}`} color={COLORS[i]}/>
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} tickFormatter={fmtCr}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={95} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="revenue" name="Revenue" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="revenue" name="Revenue" radius={[0,3,3,0]}>
                 {byChan.map((_,i)=><Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>
@@ -70,7 +70,7 @@ ${fullMoney(c.revenue)}`} color={COLORS[i]}/>
               <XAxis dataKey="name" tick={{ fill:'var(--text3)', fontSize:9 }} tickLine={false} axisLine={false} angle={-25} textAnchor="end"/>
               <YAxis tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false} width={30}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Orders" radius={[3,3,0,0]}>
+              <Bar isAnimationActive={false} dataKey="orders" name="Orders" radius={[3,3,0,0]}>
                 {byChan.map((_,i)=><Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>
@@ -85,7 +85,7 @@ ${fullMoney(c.revenue)}`} color={COLORS[i]}/>
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={80} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Orders" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="orders" name="Orders" radius={[0,3,3,0]}>
                 {byPay.map((_,i)=><Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>
@@ -97,7 +97,7 @@ ${fullMoney(c.revenue)}`} color={COLORS[i]}/>
               <XAxis type="number" tick={{ fill:'var(--text3)', fontSize:10 }} tickLine={false} axisLine={false}/>
               <YAxis type="category" dataKey="name" tick={{ fill:'var(--text2)', fontSize:10 }} width={110} tickLine={false} axisLine={false}/>
               <Tooltip content={<TT/>}/>
-              <Bar dataKey="orders" name="Orders" radius={[0,3,3,0]}>
+              <Bar isAnimationActive={false} dataKey="orders" name="Orders" radius={[0,3,3,0]}>
                 {byFin.slice(0,8).map((_,i)=><Cell key={i} fill={COLORS[i%COLORS.length]}/>)}
               </Bar>
             </BarChart>

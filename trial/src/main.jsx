@@ -29,7 +29,7 @@ function Root() {
       if (!alive) return;
       setGate(r.ok
         ? { state: 'in', email: r.email || 'PW Orders' }
-        : { state: 'out', revoked: !!r.revoked });
+        : { state: 'out', revoked: !!r.revoked, googleClientId: r.googleClientId || '', domain: r.domain || '', googleOnly: !!r.googleOnly });
     });
     return () => { alive = false; };
   }, []);
@@ -44,7 +44,7 @@ function Root() {
       </div>
     );
   }
-  if (gate.state === 'out') return <AccessGate revoked={gate.revoked} />;
+  if (gate.state === 'out') return <AccessGate revoked={gate.revoked} googleClientId={gate.googleClientId} domain={gate.domain} googleOnly={gate.googleOnly} />;
 
   return <App userEmail={gate.email}
               onLogout={async () => { await clearToken(); window.location.reload(); }} />;

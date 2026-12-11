@@ -1,7 +1,7 @@
 # Local Claude Code settings (machine-specific — not for the repo)
 .claude/settings.local.json
 
-# Tunnel binary - 54MB, downloaded not authored. See tools/restart-tunnel.ps1
+# Tunnel binary - 54MB, downloaded not authored (legacy; ngrok is used now).
 tools/cloudflared.exe
 trial/scripts/daily_report_preview.html
 trial/scripts/PW_Store_Daily_Report.xlsx
@@ -31,3 +31,6 @@ trial/scripts/.b2b_sheet_last_good.csv.gz
 trial/scripts/*.prof
 trial/scripts/daily_report_*.html
 trial/public/data/batches.json
+
+# Security revalidation E-02: the tunnel hostname stays on this machine only.
+tools/tunnel-url.local.txt

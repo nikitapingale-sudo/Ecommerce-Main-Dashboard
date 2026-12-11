@@ -34,10 +34,16 @@ export const PAGE_NEEDS = {
     dims: ['channel', 'payment', 'orderCategory', 'orderStatus',
            'parent', 'materialType', 'purchaseLevel'],
   },
-  sku:        { parts: [...BASE_PARTS, 'sku'],           dims: [] },
-  components: { parts: [...BASE_PARTS, 'hierarchy'],     dims: [] },
+  // Keyed by the ROUTE id ('skusummary', see App.jsx). It was keyed 'sku', which
+  // no route uses, so the SKU page fell through to FALLBACK: every filter change
+  // there computed all 20 dimensions and never asked for the SKU table at all.
+  skusummary: { parts: [...BASE_PARTS, 'sku'],           dims: [] },
+  // Component Level Summary draws only what it fetches itself (/components).
+  components: { parts: BASE_PARTS,                       dims: [] },
   coupons:    { parts: [...BASE_PARTS, 'couponStats'],   dims: ['coupon'] },
-  targets:    { parts: [...BASE_PARTS, 'targetAchievement'], dims: [] },
+  // Target vs Achieved fetches its own part (fetchTargets); asking for it here
+  // as well made every filter change compute it twice.
+  targets:    { parts: BASE_PARTS,                       dims: [] },
   funnel:     { parts: [...BASE_PARTS, 'date'],          dims: [] },
   pendency:   { parts: [...BASE_PARTS, 'pendency'],      dims: ['orderStatus', 'parent', 'channel'] },
   geographic: { parts: [...BASE_PARTS, 'movers'],        dims: ['state', 'city'] },
@@ -59,6 +65,7 @@ export const PAGE_NEEDS = {
   // metrics — neither needs anything else out of the bundle.
   rawdata:  { parts: BASE_PARTS, dims: [] },
   actions:  { parts: BASE_PARTS, dims: [] },
+  ecomwallah: { parts: BASE_PARTS, dims: [] },
   // Batches Info fetches its own data (/batches); nothing from the orders bundle.
   batches:  { parts: BASE_PARTS, dims: [] },
 };
@@ -76,5 +83,11 @@ export function needsFor(pageId) {
   const n = PAGE_NEEDS[pageId] || FALLBACK;
   // `grans` is optional per page; absent means "whatever the server defaults
   // to" (all three), which is what the snapshot carries.
-  return { grans: [], ...n };
+  // The dimension tables live in the `by` part, and the server only builds it
+  // when `by` is asked for by name - listing `dims` alone returned NO tables.
+  // A page that listed dimensions without `by` (Geographic, Coupons, Pendency,
+  // Fulfilment, Operations) therefore kept showing the previous filter's
+  // breakdowns under the new filter. Any page with dimensions gets `by`.
+  const parts = n.dims.length && !n.parts.includes('by') ? [...n.parts, 'by'] : n.parts;
+  return { grans: [], ...n, parts };
 }

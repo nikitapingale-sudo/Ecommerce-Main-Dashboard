@@ -43,18 +43,26 @@ function FilterSection({ icon, label, options, selected, onChange, invert }) {
     [options, q]);
   // In invert mode `selected` holds what to HIDE, so a box is ticked when the
   // option is NOT in the array. Everything else below works off isOn/setOn.
-  const isOn = opt => invert ? !selected.includes(opt) : selected.includes(opt);
+  // Set lookups: with 2,000 coupon codes, `includes` per row per render was
+  // millions of comparisons on every tick.
+  const selSet = useMemo(() => new Set(selected), [selected]);
+  const isOn = opt => invert ? !selSet.has(opt) : selSet.has(opt);
+  // Draw at most this many rows. The full list is still searchable and "Select
+  // all" still acts on every match - only the painting is capped.
+  const SHOWN = 200;
+  const shown = filtered.length > SHOWN ? filtered.slice(0, SHOWN) : filtered;
   const allSel = filtered.length > 0 && filtered.every(isOn);
   const toggle = opt => invert
     ? onChange(selected.includes(opt) ? selected.filter(v => v !== opt) : [...selected, opt])
     : (selected.includes(opt) ? onChange(selected.filter(v => v !== opt)) : onChange([...selected, opt]));
   const toggleAll = () => {
+    const fset = new Set(filtered);
     if (invert) {
       // ticked "select all" => hide nothing from the visible list
-      return onChange(allSel ? [...new Set([...selected, ...filtered])] : selected.filter(v => !filtered.includes(v)));
+      return onChange(allSel ? [...new Set([...selected, ...filtered])] : selected.filter(v => !fset.has(v)));
     }
     return allSel
-      ? onChange(selected.filter(v => !filtered.includes(v)))
+      ? onChange(selected.filter(v => !fset.has(v)))
       : onChange([...new Set([...selected, ...filtered])]);
   };
   // Badge: number of applied values. In invert mode count only exclusions that
@@ -89,7 +97,7 @@ function FilterSection({ icon, label, options, selected, onChange, invert }) {
           <div style={{ maxHeight:190, overflowY:'auto', marginTop:2 }}>
             {filtered.length === 0
               ? <div style={{ padding:'10px', fontSize:12, color:'var(--text3)', textAlign:'center' }}>No matches</div>
-              : filtered.map(opt => {
+              : shown.map(opt => {
                   const sel = isOn(opt);
                   return (
                     <div key={opt} onClick={() => toggle(opt)} style={{ display:'flex', alignItems:'center', gap:8, padding:'5px 4px', cursor:'pointer', fontSize:12, color: sel ? 'var(--accent)' : 'var(--text2)' }}>
@@ -98,6 +106,11 @@ function FilterSection({ icon, label, options, selected, onChange, invert }) {
                     </div>
                   );
                 })}
+            {filtered.length > shown.length && (
+              <div style={{ padding:'8px 4px', fontSize:11, color:'var(--text3)' }}>
+                Showing {shown.length} of {filtered.length.toLocaleString('en-IN')} - type in the search box to narrow down.
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -150,7 +163,7 @@ export default function FilterPanel({ open, onClose, filters, onChange, onReset,
 
   return (
     <div style={{ position:'fixed', inset:0, zIndex:9500, display:'flex' }}>
-      <div onClick={onClose} style={{ position:'absolute', inset:0, background:'rgba(15,23,42,.42)', backdropFilter:'blur(2px)' }}/>
+      <div onClick={onClose} style={{ position:'absolute', inset:0, background:'rgba(15,23,42,.42)' }}/>
       <div style={{ position:'relative', width:340, maxWidth:'88vw', height:'100%', background:'var(--surface)',
                     borderRight:'1px solid var(--border)', boxShadow:'var(--shadow2)',
                     display:'flex', flexDirection:'column', animation:'pwslide .2s ease' }}>

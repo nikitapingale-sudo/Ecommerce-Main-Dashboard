@@ -5,8 +5,8 @@ PhysicsWallah's network**, expose it over **HTTPS** with a **stable URL**, so th
 Vercel frontend (`https://pw-orders-live.vercel.app`) shows live data 24/7 — independent
 of anyone's laptop.
 
-Why internal: the API queries **Trino at `<TRINO_HOST>` (private
-`10.x` IP)**, which is only reachable from inside the PW network. A public PaaS (Render,
+Why internal: the API queries **Trino at `<TRINO_HOST>` (internal
+address)**, which is only reachable from inside the PW network. A public PaaS (Render,
 etc.) cannot connect — so the host must be a PW-network machine.
 
 ---
@@ -15,12 +15,12 @@ etc.) cannot connect — so the host must be a PW-network machine.
 - Linux VM / container host **inside the PW network** (an internal VM, or EC2 in PW's VPC).
 - **Always-on**, **≥ 2 GB RAM** (holds the ~860k-row dataset in memory).
 - **Docker** installed.
-- Can reach Trino — verify: `curl -m5 -k https://<TRINO_HOST>:443` should connect.
+- Can reach Trino — verify: `curl -m5 https://<TRINO_HOST>:443` should connect (no `-k`: a certificate error here is a finding, not something to skip).
 - Outbound internet (for the chatbot's Groq calls + the tunnel, if used).
 
 ## 2. Get the code & build
 ```bash
-git clone https://github.com/nikitapingale-sudo/Ecommerce-Main-Dashboard.git
+git clone <REPO_URL>   # ask the dashboard owner for the repository link
 cd Ecommerce-Main-Dashboard/trial
 docker build -t pw-orders-api .
 ```
@@ -47,6 +47,8 @@ The Vercel site is HTTPS, so the API must be HTTPS too. Use whichever fits PW's 
 **Option A — Cloudflare Tunnel (no inbound firewall change; great for internal boxes)**
 Needs a Cloudflare account + a domain on Cloudflare. Outbound-only.
 ```bash
+# Install a PINNED cloudflared release and check its SHA-256 against the value
+# published on the release page before running it (security revalidation E-24).
 cloudflared tunnel login
 cloudflared tunnel create pw-orders-api
 cloudflared tunnel route dns pw-orders-api pw-orders-api.<your-domain>
